@@ -1,0 +1,20 @@
+[package]
+name = "rbtray"
+version = "5.0.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "把窗口收进系统托盘的小工具：标题栏右键或 Ctrl+Alt+下箭头"
+
+[[bin]]
+name = "RBTray"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+] }

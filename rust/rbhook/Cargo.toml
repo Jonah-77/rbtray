@@ -1,0 +1,17 @@
+[package]
+name = "rbhook"
+version = "5.0.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "RBTray 的窗口钩子 DLL（注入到各进程，捕获标题栏右键与窗口状态变化）"
+
+[lib]
+name = "RBHook"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

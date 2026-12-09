@@ -21,3 +21,6 @@
 *.zip
 *.FileListAbsolute.txt
 !/**/RBTray.exe
+
+# Rust
+/rust/target/
