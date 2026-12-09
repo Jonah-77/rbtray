@@ -629,6 +629,10 @@ fn main() {
             }
             return;
         }
+        // --exit 时没有实例在跑，就没有可关的东西，别顺手起一个新的
+        if should_exit {
+            return;
+        }
 
         let state = Box::new(State {
             hlib: std::ptr::null_mut(),
