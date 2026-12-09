@@ -19,6 +19,11 @@ const NAME: &str = "RBTrayHook";
 const WM_ADDTRAY: u32 = 0x0401;
 const WM_REFRTRAY: u32 = 0x0403;
 
+use std::sync::atomic::{AtomicU32, Ordering};
+static HOOK_HITS: AtomicU32 = AtomicU32::new(0);
+static LAST_MSG: AtomicU32 = AtomicU32::new(0);
+static LAST_CODE: AtomicU32 = AtomicU32::new(0);
+static LAST_HWND: AtomicU32 = AtomicU32::new(0);
 static mut H_MOUSE_RAW: HHOOK = std::ptr::null_mut();
 static mut H_WND_RAW: HHOOK = std::ptr::null_mut();
 static mut LAST_HIT: HWND = std::ptr::null_mut();
@@ -34,32 +39,38 @@ unsafe fn main_window() -> HWND {
     FindWindowW(n, n)
 }
 
+/// 命中判定与通知：真实钩子和自测共用这一份。
+#[no_mangle]
+pub unsafe extern "C" fn HandleHit(msg: u32, hwnd: HWND, hitcode: u32, shift: BOOL) -> BOOL {
+    let hit = hitcode == HTMINBUTTON || (hitcode == HTCAPTION && shift != 0);
+    if !hit {
+        return 0;
+    }
+    if msg == WM_NCRBUTTONDOWN {
+        // 按下就收，和原版一致：吞掉之后系统不会再送抬起
+        LAST_HIT = hwnd;
+        let top = main_window();
+        if !top.is_null() {
+            PostMessageW(top, WM_ADDTRAY, 0, hwnd as isize);
+        }
+        return 1;
+    }
+    0
+}
+
 /// 标题栏右键：命中最小化按钮，或 Shift + 标题栏。
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    HOOK_HITS.fetch_add(1, Ordering::Relaxed);
     if code >= 0 {
         let info = &*(lparam as *const MOUSEHOOKSTRUCT);
         let msg = wparam as u32;
+        LAST_MSG.store(msg, Ordering::Relaxed);
+        LAST_CODE.store(info.wHitTestCode as u32, Ordering::Relaxed);
+        LAST_HWND.store(info.hwnd as u32, Ordering::Relaxed);
         if msg == WM_NCRBUTTONDOWN || msg == WM_NCRBUTTONUP {
             if info.wHitTestCode != HTCLIENT {
                 let shift = ((GetKeyState(VK_SHIFT as i32) as u16) & 0x8000) != 0;
-                let hit = info.wHitTestCode == HTMINBUTTON
-                    || (info.wHitTestCode == HTCAPTION && shift);
-                if hit {
-                    if msg == WM_NCRBUTTONDOWN {
-                        // 按下就收，和原版一致：吞掉之后系统不会再送抬起
-                        LAST_HIT = info.hwnd;
-                        let top = main_window();
-                        if !top.is_null() {
-                            PostMessageW(top, WM_ADDTRAY, 0, info.hwnd as isize);
-                        }
-                    } else if info.hwnd != LAST_HIT {
-                        // 抬起落在别的窗口上算误触，先前的动作已经发生，这里只收拾状态
-                    }
-                    LAST_HIT = if msg == WM_NCRBUTTONUP {
-                        std::ptr::null_mut()
-                    } else {
-                        LAST_HIT
-                    };
+                if HandleHit(msg, info.hwnd, info.wHitTestCode as u32, shift as BOOL) != 0 {
                     return 1;
                 }
                 if msg == WM_NCRBUTTONUP {
@@ -114,4 +125,21 @@ pub unsafe extern "C" fn UnRegisterHook() {
         UnhookWindowsHookEx(H_WND_RAW);
         H_WND_RAW = std::ptr::null_mut();
     }
+}
+
+/// 由主程序调用：钩子被调用过多少次（自测用）。
+#[no_mangle]
+pub extern "C" fn HookHits() -> u32 {
+    HOOK_HITS.load(Ordering::Relaxed)
+}
+
+/// 由主程序调用：最近一次鼠标钩子的消息号与命中码，高位消息、低位命中码。
+#[no_mangle]
+pub extern "C" fn LastMouse() -> u64 {
+    ((LAST_MSG.load(Ordering::Relaxed) as u64) << 32) | LAST_CODE.load(Ordering::Relaxed) as u64
+}
+
+#[no_mangle]
+pub extern "C" fn LastHwnd() -> u32 {
+    LAST_HWND.load(Ordering::Relaxed)
 }

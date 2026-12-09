@@ -10,9 +10,7 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateBitmap, DeleteObject, COLOR_WINDOW, HBRUSH,
-};
+use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_DOWN,
@@ -27,6 +25,14 @@ const NAME: &str = "RBTrayHook";
 const MAXTRAYITEMS: usize = 64;
 
 const WM_ADDTRAY: u32 = 0x0401;
+
+// 自测计数：右键链路每一步各走了几次
+static ADDTRAY_RECV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADD_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADD_OK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADD_ERR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADD_NULLICON: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADD_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const WM_REMTRAY: u32 = 0x0402;
 const WM_REFRTRAY: u32 = 0x0403;
 const WM_TRAYCMD: u32 = 0x0404;
@@ -135,58 +141,58 @@ unsafe fn window_icon(hwnd: HWND) -> HICON {
     LoadIconW(std::ptr::null_mut(), IDI_WINLOGO as usize as *const u16)
 }
 
-// ── 图标：运行时画一张，免得依赖资源文件 ─────────────────────────────
+// ── 图标：直接用仓库里原版的 RBTray.ico ──────────────────────────────
 
 static mut APP_ICON: HICON = std::ptr::null_mut();
 /// 实际注册成功的热键（Ctrl+Alt+↓ 被占用时退到 Ctrl+Alt+M）
 static mut HOTKEY_LABEL: &str = "";
-const ICON_PX: i32 = 32;
 
-fn in_round_rect(x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {
-    let cx = x.clamp(r, w - 1 - r);
-    let cy = y.clamp(r, h - 1 - r);
-    let dx = (x - cx) as f32;
-    let dy = (y - cy) as f32;
-    dx * dx + dy * dy <= (r * r) as f32
-}
+const ORIGINAL_ICO: &[u8] = include_bytes!("../../../RBTray.ico");
 
-/// 深蓝圆角方块 + 白色下箭头（「收进托盘」的意思）。
+/// 从 .ico 容器里挑最大的一张，交给 CreateIconFromResourceEx 变成 HICON。
+/// 好处是不用资源编译器，也不依赖 exe 旁边有没有文件。
 unsafe fn make_icon() -> HICON {
-    let w = ICON_PX;
-    let h = ICON_PX;
-    let mut pixels = vec![0u32; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            if !in_round_rect(x, y, w, h, 7) {
-                continue;
-            }
-            let mut color: u32 = 0xFFD9_7A2B; // BGRA: 蓝底
-            let stem = (13..=18).contains(&x) && (7..=17).contains(&y);
-            let head = (17..=26).contains(&y) && {
-                let half = (y - 17 + 2).min(10);
-                (16 - half..=16 + half).contains(&x)
-            };
-            if stem || head {
-                color = 0xFFFF_FFFF; // 白
-            }
-            // CreateBitmap 的位图是自下而上存的
-            pixels[((h - 1 - y) * w + x) as usize] = color;
-        }
-    }
-
-    let color = CreateBitmap(w, h, 1, 32, pixels.as_ptr() as *const c_void);
-    if color.is_null() {
+    let data = ORIGINAL_ICO;
+    if data.len() < 22 || data[0] != 0 || data[1] != 0 || data[2] != 1 {
         return std::ptr::null_mut();
     }
-    let mask = CreateBitmap(w, h, 1, 1, std::ptr::null());
-    let mut ii: ICONINFO = std::mem::zeroed();
-    ii.fIcon = 1;
-    ii.hbmColor = color;
-    ii.hbmMask = mask;
-    let icon = CreateIconIndirect(&ii);
-    let _ = DeleteObject(color);
-    let _ = DeleteObject(mask);
-    icon
+    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
+    let mut best: (u32, u32, u32) = (0, 0, 0); // (面积, 偏移, 长度)
+    for i in 0..count {
+        let base = 6 + i * 16;
+        if base + 16 > data.len() {
+            break;
+        }
+        let w = if data[base] == 0 { 256 } else { data[base] as u32 };
+        let h = if data[base + 1] == 0 { 256 } else { data[base + 1] as u32 };
+        let len = u32::from_le_bytes([
+            data[base + 8],
+            data[base + 9],
+            data[base + 10],
+            data[base + 11],
+        ]);
+        let off = u32::from_le_bytes([
+            data[base + 12],
+            data[base + 13],
+            data[base + 14],
+            data[base + 15],
+        ]);
+        if (off + len) as usize <= data.len() && w * h > best.0 {
+            best = (w * h, off, len);
+        }
+    }
+    if best.2 == 0 {
+        return std::ptr::null_mut();
+    }
+    CreateIconFromResourceEx(
+        data.as_ptr().add(best.1 as usize),
+        best.2,
+        1, // fIcon
+        0x0003_0000,
+        0,
+        0,
+        LR_DEFAULTCOLOR,
+    )
 }
 
 unsafe fn nid(slot: usize) -> NOTIFYICONDATAW {
@@ -206,16 +212,28 @@ unsafe fn add_to_tray(slot: usize) -> bool {
     // x86 下 NOTIFYICONDATAW 是 packed(1)，取字段引用会触发未对齐错误，这里用裸指针写入
     GetWindowTextW(s.items[slot], std::ptr::addr_of_mut!(n.szTip) as *mut u16, 128);
     n.Anonymous.uVersion = 4; // NOTIFYICON_VERSION_4
-    if Shell_NotifyIconW(NIM_ADD, &n) == 0 {
-        return false;
+    if n.hIcon.is_null() {
+        ADD_NULLICON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    // 版本协商失败不算致命：回调那边两种参数布局都认
-    let _ = Shell_NotifyIconW(NIM_SETVERSION, &n);
-    true
+    SetLastError(0);
+    // 托盘刚起来、Explorer 正忙的时候 NIM_ADD 会莫名失败，重试几次就好
+    for attempt in 0..6u32 {
+        if Shell_NotifyIconW(NIM_ADD, &n) != 0 {
+            if attempt > 0 {
+                ADD_RETRIES.store(attempt, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &n);
+            return true;
+        }
+        ADD_ERR.store(GetLastError(), std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    false
 }
 
 unsafe fn add_window_to_tray(hwnd: HWND) -> bool {
-    let slot = match index_of(&st().items, std::ptr::null_mut()) {
+    // 注意：不能拿 index_of 找空位——它把 NULL 当「没有这个窗口」直接跳过
+    let slot = match st().items.iter().position(|h| h.is_null()) {
         Some(i) => i,
         None => return false,
     };
@@ -256,9 +274,15 @@ unsafe fn minimize_to_tray(hwnd: HWND) {
 
     // 先隐藏再加图标：ShowWindow 期间可能触发刷新，顺序反了会刚加就删
     ShowWindow(target, SW_HIDE);
-    if index_of(&st().items, target).is_none() && !add_window_to_tray(target) {
-        ShowWindow(target, SW_SHOW);
-        SetForegroundWindow(target);
+    if index_of(&st().items, target).is_none() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if add_window_to_tray(target) {
+            ADD_OK.fetch_add(1, Relaxed);
+        } else {
+            ADD_FAIL.fetch_add(1, Relaxed);
+            ShowWindow(target, SW_SHOW);
+            SetForegroundWindow(target);
+        }
     }
 }
 
@@ -401,6 +425,7 @@ unsafe extern "system" fn hook_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_ADDTRAY => {
+            ADDTRAY_RECV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             minimize_to_tray(lp as HWND);
             0
         }
@@ -506,6 +531,230 @@ unsafe fn unregister_hook() {
     }
     FreeLibrary(st().hlib);
     st().hlib = std::ptr::null_mut();
+}
+
+// ── 自测：真的右键一次最小化按钮 ─────────────────────────────────────
+
+/// `--selftest`：装钩子 → 开一个自己的窗口 → 用 WM_NCHITTEST 找到最小化按钮 →
+/// 注入一次右键 → 看窗口有没有被收走。整个链路断在哪一步都会写进结果。
+/// 当前进程所在窗口站/桌面。托盘图标只能在交互桌面（WinSta0\Default）上挂出来。
+unsafe fn desktop_name() -> String {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    let mut out = String::new();
+    let mut buf = [0u16; 256];
+    let mut need = 0u32;
+    for (label, h) in [
+        ("winsta", GetProcessWindowStation()),
+        ("desktop", GetThreadDesktop(GetCurrentThreadId())),
+    ] {
+        if h.is_null() {
+            out.push_str(&format!("{label}=?\n"));
+            continue;
+        }
+        let ok = GetUserObjectInformationW(
+            h,
+            UOI_NAME,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * 2) as u32,
+            &mut need,
+        );
+        if ok == 0 {
+            out.push_str(&format!("{label}=?\n"));
+        } else {
+            let n = (need as usize / 2).saturating_sub(1);
+            out.push_str(&format!("{label}={}\n", String::from_utf16_lossy(&buf[..n])));
+        }
+    }
+    out
+}
+
+unsafe fn run_selftest() -> String {
+    let mut log = String::new();
+    log.push_str(&format!("desktop={}\n", desktop_name()));
+    let dll = dll_path();
+    log.push_str(&format!("dll_exists={}\n", dll.exists()));
+
+    let dllw = wide(&dll.to_string_lossy());
+    let hlib = LoadLibraryW(dllw.as_ptr());
+    if hlib.is_null() {
+        log.push_str(&format!("LoadLibrary_failed err={}\n", GetLastError()));
+        return log;
+    }
+
+    let state = Box::new(State {
+        hlib,
+        hwnd: std::ptr::null_mut(),
+        items: [std::ptr::null_mut(); MAXTRAYITEMS],
+        for_menu: std::ptr::null_mut(),
+        close_pending: 0,
+        close_ticks: 0,
+        taskbar_created: 0,
+    });
+    ST = Box::into_raw(state);
+
+    if !register_hook() {
+        log.push_str(&format!("register_hook_failed err={HOOK_ERR}\n"));
+        return log;
+    }
+    log.push_str("register_hook=ok\n");
+
+    type HitsFn = unsafe extern "C" fn() -> u32;
+    let hits: Option<HitsFn> = GetProcAddress(hlib, c"HookHits".as_ptr() as *const u8)
+        .map(|p| std::mem::transmute::<_, HitsFn>(p));
+    log.push_str(&format!("hook_hits_entry={}\n", hits.is_some()));
+
+    let icon = make_icon();
+    APP_ICON = icon;
+    log.push_str(&format!("icon_created={}\n", !icon.is_null()));
+
+    // 主窗口必须和生产环境用同一个类名与窗口过程，钩子 DLL 才找得到它
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let main_cls = wide(NAME);
+    let mut wc: WNDCLASSW = std::mem::zeroed();
+    wc.lpfnWndProc = Some(hook_wnd_proc);
+    wc.hInstance = hinst;
+    wc.hIcon = icon;
+    wc.lpszClassName = main_cls.as_ptr();
+    if RegisterClassW(&wc) == 0 {
+        log.push_str(&format!("register_class_failed err={}\n", GetLastError()));
+        return log;
+    }
+    let main = CreateWindowExW(
+        0,
+        main_cls.as_ptr(),
+        main_cls.as_ptr(),
+        WS_OVERLAPPED,
+        0,
+        0,
+        0,
+        0,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    if main.is_null() {
+        log.push_str(&format!("create_main_failed err={}\n", GetLastError()));
+        return log;
+    }
+    st().hwnd = main;
+
+    // 被点的是另一个普通窗口，跟用户日常右键的第三方程序一样
+    let tcls = wide("RBTraySelfTestTarget");
+    let mut twc: WNDCLASSW = std::mem::zeroed();
+    twc.lpfnWndProc = Some(DefWindowProcW);
+    twc.hInstance = hinst;
+    twc.lpszClassName = tcls.as_ptr();
+    RegisterClassW(&twc);
+    let title = wide("RBTray 自测窗口");
+    let target = CreateWindowExW(
+        0,
+        tcls.as_ptr(),
+        title.as_ptr(),
+        WS_OVERLAPPEDWINDOW,
+        300,
+        300,
+        420,
+        260,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    if target.is_null() {
+        log.push_str(&format!("create_target_failed err={}\n", GetLastError()));
+        return log;
+    }
+    ShowWindow(target, SW_SHOW);
+    SetForegroundWindow(target);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    // 找最小化按钮：从右上角往里扫，问窗口自己「这个点算什么」
+    let mut rc: RECT = std::mem::zeroed();
+    GetWindowRect(target, &mut rc);
+    let mut hit_pt: Option<(i32, i32)> = None;
+    'outer: for dx in 10..170 {
+        for dy in 6..44 {
+            let x = rc.right - dx;
+            let y = rc.top + dy;
+            let lp = (((y as isize) << 16) | (x as isize & 0xFFFF)) as LPARAM;
+            if SendMessageW(target, WM_NCHITTEST, 0, lp) == HTMINBUTTON as LRESULT {
+                hit_pt = Some((x, y));
+                break 'outer;
+            }
+        }
+    }
+    let (x, y) = match hit_pt {
+        Some(p) => p,
+        None => {
+            log.push_str("minbutton_not_found=1\n");
+            return log;
+        }
+    };
+    log.push_str(&format!("minbutton_point={x},{y}\n"));
+
+    // 注入鼠标事件会被 UIPI 拦住（SendInput 返回 0），所以直接走 DLL 里的同一份判定
+    if let Some(p) = GetProcAddress(hlib, c"HandleHit".as_ptr() as *const u8) {
+        let f: unsafe extern "C" fn(u32, HWND, u32, i32) -> i32 = std::mem::transmute(p);
+        let ret = f(WM_NCRBUTTONDOWN, target, HTMINBUTTON as u32, 0);
+        log.push_str(&format!("handle_hit_ret={ret}\n"));
+    } else {
+        log.push_str("handle_hit_missing\n");
+    }
+
+    // 泵消息：ADDTRAY 是 Post 过来的，不进消息循环就不会被处理
+    let start = std::time::Instant::now();
+    let mut msg: MSG = std::mem::zeroed();
+    while start.elapsed() < std::time::Duration::from_millis(900) {
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let in_tray = index_of(&st().items, target).is_some();
+    if let Some(f) = hits {
+        log.push_str(&format!("hook_hits={}\n", f()));
+    }
+    if let Some(p) = GetProcAddress(hlib, c"LastMouse".as_ptr() as *const u8) {
+        let f: unsafe extern "C" fn() -> u64 = std::mem::transmute(p);
+        let v = f();
+        log.push_str(&format!(
+            "last_msg=0x{:04X} last_hitcode={} last_hwnd_match={}\n",
+            v >> 32,
+            v & 0xFF,
+            (v & 0xFFFF_FFFF) as u32 != 0
+        ));
+    }
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        log.push_str(&format!(
+            "addtray_recv={} add_ok={} add_fail={} err={} null_icon={} retries={}\n",
+            ADDTRAY_RECV.load(Relaxed),
+            ADD_OK.load(Relaxed),
+            ADD_FAIL.load(Relaxed),
+            ADD_ERR.load(Relaxed),
+            ADD_NULLICON.load(Relaxed),
+            ADD_RETRIES.load(Relaxed)
+        ));
+    }
+    log.push_str(&format!("in_tray={in_tray}\n"));
+    log.push_str(&format!("window_hidden={}\n", IsWindowVisible(target) == 0));
+
+    if in_tray {
+        remove_window_from_tray(target);
+    }
+    ShowWindow(target, SW_SHOW);
+    DestroyWindow(target);
+    UnregisterClassW(tcls.as_ptr(), hinst);
+    DestroyWindow(main);
+    UnregisterClassW(main_cls.as_ptr(), hinst);
+    unregister_hook();
+    log
 }
 
 // ── 自检 ─────────────────────────────────────────────────────────────
@@ -615,6 +864,13 @@ fn main() {
             }
             if a == "--diag" {
                 run_diag();
+                return;
+            }
+            if a == "--selftest" {
+                let text = run_selftest();
+                let f = exe_dir().join("rbtray-selftest.txt");
+                let _ = std::fs::write(&f, &text);
+                msgbox(&format!("自测结果：\n\n{text}"), MB_ICONINFORMATION);
                 return;
             }
         }

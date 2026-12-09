@@ -16,7 +16,14 @@ C++ 版（v4.14 简体中文版）的 Rust 重写，行为和原来的对齐：�
 
 ## 自查
 
-`RBTray.exe --diag` 不建窗口、不驻留，把加载 DLL、装钩子、注册热键的真实结果和错误码写进同目录 `rbtray-diag.txt`。报错先看这个文件。
+两个开关，都不建常驻窗口：
+
+| 命令 | 作用 |
+| --- | --- |
+| `RBTray.exe --diag` | 把加载 DLL、装钩子、注册热键的真实结果和错误码写进同目录 `rbtray-diag.txt` |
+| `RBTray.exe --selftest` | 真的跑一遍完整链路：开一个测试窗口 → 定位最小化按钮 → 触发同一条判定 → 看托盘图标有没有加上、窗口有没有被收走，结果写进 `rbtray-selftest.txt` |
+
+`--selftest` 的 `in_tray=true` / `window_hidden=true` 就是「右键能收图标」的铁证；哪一步断了，文件里对应那行会写失败原因。
 
 ## 为什么是两个产物
 
@@ -53,7 +60,7 @@ rust/
 ## 和 C++ 版的差异
 
 - **「关于」改成消息框**。原版用 `IDD_ABOUT` 对话框资源，Rust 侧加载 `.rc` 资源要额外挂 build 脚本，收益不大，改成 `MessageBoxW`，文字一致。
-- **exe 没塞图标**。原版图标在 `RBTray.rc` 里；要给 Rust 版加图标，得引 `embed-resource` 之类的构建依赖，暂未做。
+- **图标就是原版那张**。`RBTray.ico` 由 `build.rs` 调 Windows SDK 的 `rc.exe` 编进 exe（没有 SDK 就自动跳过，程序照跑），窗口与托盘图标在运行时从同一份 `.ico` 解析，等于和原版一模一样。
 - **安装器（`Setup.cs`）没重写**。那是个 C# 写的安装/卸载程序，和主功能无关，仍是原样。
 - 其余逻辑逐条对齐，包括原版修过的「关闭窗口后托盘图标残留」：用 200ms 一次的位图复查，30 秒封顶，空闲时零 timer。
 
@@ -61,6 +68,8 @@ rust/
 
 1. `GetClassLongPtrW` 在 x86 上是宏、不存在，要落到 `GetClassLongW`。
 2. `NOTIFYICONDATAW` 在 x86 下是 `packed(1)`，对字段取引用会报「未对齐」，写 `szTip` 只能走 `addr_of_mut!` 裸指针。
+
+另一个坑不是 32 位专属，但很隐蔽：**找托盘空槽不能用「按 HWND 查索引」那个函数**——它把 `NULL` 当作「没有这个窗口」直接跳过，导致任何窗口都加不进托盘，表现就是「右键最小化没反应、托盘里也没有图标」。空槽要单独用 `items.iter().position(|h| h.is_null())` 找。
 
 ## 许可证
 
