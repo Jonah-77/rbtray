@@ -33,6 +33,9 @@ static ADD_OK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 static ADD_ERR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static ADD_NULLICON: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static ADD_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TRAYCMD_RECV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TRAYCMD_LAST_EV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static VERSION_OK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const WM_REMTRAY: u32 = 0x0402;
 const WM_REFRTRAY: u32 = 0x0403;
 const WM_TRAYCMD: u32 = 0x0404;
@@ -48,7 +51,7 @@ const CLOSE_POLL_MAX: i32 = 150; // 上限 30 秒
 
 /// NOTIFYICON_VERSION_4 的回调事件号（避免依赖外壳头里的宏）
 const NIN_SELECT_V4: u32 = 0x0400;
-const NIN_KEYSELECT_V4: u32 = 0x0401;
+// NIN_KEYSELECT(0x0401) 也走同一个默认分支，不必单列常量
 
 struct State {
     hlib: HMODULE,
@@ -195,11 +198,39 @@ unsafe fn make_icon() -> HICON {
     )
 }
 
+/// 托盘回调流水账：只写一行，超过 64KB 就重来。排查「点了没反应」全靠它。
+unsafe fn log_tray_event(uid: usize, ev: u32) {
+    let f = exe_dir().join("rbtray-tray.log");
+    if let Ok(meta) = std::fs::metadata(&f) {
+        if meta.len() > 64 * 1024 {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    let slot = uid.wrapping_sub(1);
+    let name = if slot < MAXTRAYITEMS {
+        let h = st().items[slot];
+        if h.is_null() {
+            String::from("(空槽)")
+        } else {
+            let mut buf = [0u16; 260];
+            let n = GetWindowTextW(h, buf.as_mut_ptr(), 260);
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        }
+    } else {
+        String::from("(越界)")
+    };
+    let line = format!("uid={uid} ev=0x{ev:04X} slot={slot} win={name}\n");
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        use std::io::Write;
+        let _ = fh.write_all(line.as_bytes());
+    }
+}
+
 unsafe fn nid(slot: usize) -> NOTIFYICONDATAW {
     let mut n: NOTIFYICONDATAW = std::mem::zeroed();
     n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     n.hWnd = st().hwnd;
-    n.uID = slot as u32;
+    n.uID = slot as u32 + 1; // 0 号在托盘里容易被当成「没有 id」，从 1 起
     n
 }
 
@@ -222,7 +253,9 @@ unsafe fn add_to_tray(slot: usize) -> bool {
             if attempt > 0 {
                 ADD_RETRIES.store(attempt, std::sync::atomic::Ordering::Relaxed);
             }
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &n);
+            if Shell_NotifyIconW(NIM_SETVERSION, &n) != 0 {
+                VERSION_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return true;
         }
         ADD_ERR.store(GetLastError(), std::sync::atomic::Ordering::Relaxed);
@@ -438,25 +471,34 @@ unsafe extern "system" fn hook_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_TRAYCMD => {
-            // VERSION 4 把 uID 放在 LOWORD、事件放在 HIWORD，坐标塞进 lParam；
-            // 旧协议才是 wParam=uID、lParam=消息。两种都认，免得版本协商失败就全哑。
+            // 两种布局都认：
+            //   VERSION 4  → wParam = MAKEWPARAM(uID, 事件)，lParam = 光标坐标
+            //   旧协议     → wParam = uID，lParam = 鼠标消息（WM_LBUTTONUP 之类）
             let lo = (wp & 0xFFFF) as usize;
             let hi = ((wp >> 16) & 0xFFFF) as u32;
-            let (slot, ev) = if hi != 0 {
+            let (uid, ev) = if hi != 0 {
                 (lo, hi)
             } else {
                 (wp as usize, lp as u32)
             };
-            if slot < MAXTRAYITEMS {
+            TRAYCMD_RECV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TRAYCMD_LAST_EV.store(ev, std::sync::atomic::Ordering::Relaxed);
+            log_tray_event(uid, ev);
+            let slot = uid.wrapping_sub(1); // uID 从 1 起
+            if uid != 0 && slot < MAXTRAYITEMS {
                 let target = st().items[slot];
                 if target.is_null() {
                     return 0;
                 }
-                if ev == NIN_SELECT_V4 || ev == NIN_KEYSELECT_V4 {
-                    restore_from_tray(target);
-                } else if ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP {
+                let is_menu =
+                    ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP || ev == WM_RBUTTONDOWN;
+                if is_menu {
                     st().for_menu = target;
                     execute_menu();
+                } else {
+                    // 非右键一律当左键：不管系统给了 NIN_SELECT、WM_LBUTTONUP
+                    // 还是别的什么事件号，点一下就得把窗口还回来
+                    restore_from_tray(target);
                 }
             }
             0
@@ -745,7 +787,40 @@ unsafe fn run_selftest() -> String {
     log.push_str(&format!("in_tray={in_tray}\n"));
     log.push_str(&format!("window_hidden={}\n", IsWindowVisible(target) == 0));
 
+    // 托盘回调：两种参数布局各模拟一次，必须都能把窗口叫回来
     if in_tray {
+        let sel = ((NIN_SELECT_V4 as usize) << 16) | 1; // VERSION 4：LOWORD=uID, HIWORD=事件
+        SendMessageW(main, WM_TRAYCMD, sel as WPARAM, 0);
+        log.push_str(&format!(
+            "restore_v4={} traycmd={}\n",
+            IsWindowVisible(target) != 0,
+            TRAYCMD_RECV.load(std::sync::atomic::Ordering::Relaxed)
+        ));
+    }
+    // 再收一次，用旧协议的 WM_LBUTTONUP 验证
+    if let Some(p) = GetProcAddress(hlib, c"HandleHit".as_ptr() as *const u8) {
+        let f: unsafe extern "C" fn(u32, HWND, u32, i32) -> i32 = std::mem::transmute(p);
+        f(WM_NCRBUTTONDOWN, target, HTMINBUTTON as u32, 0);
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(400) {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if index_of(&st().items, target).is_some() {
+            SendMessageW(main, WM_TRAYCMD, 1, WM_LBUTTONUP as LPARAM);
+            log.push_str(&format!(
+                "restore_legacy={} last_ev=0x{:04X} version_ok={}\n",
+                IsWindowVisible(target) != 0,
+                TRAYCMD_LAST_EV.load(std::sync::atomic::Ordering::Relaxed),
+                VERSION_OK.load(std::sync::atomic::Ordering::Relaxed)
+            ));
+        }
+    }
+
+    if index_of(&st().items, target).is_some() {
         remove_window_from_tray(target);
     }
     ShowWindow(target, SW_SHOW);

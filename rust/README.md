@@ -21,9 +21,11 @@ C++ 版（v4.14 简体中文版）的 Rust 重写，行为和原来的对齐：�
 | 命令 | 作用 |
 | --- | --- |
 | `RBTray.exe --diag` | 把加载 DLL、装钩子、注册热键的真实结果和错误码写进同目录 `rbtray-diag.txt` |
-| `RBTray.exe --selftest` | 真的跑一遍完整链路：开一个测试窗口 → 定位最小化按钮 → 触发同一条判定 → 看托盘图标有没有加上、窗口有没有被收走，结果写进 `rbtray-selftest.txt` |
+| `RBTray.exe --selftest` | 真的跑一遍完整链路：开一个测试窗口 → 定位最小化按钮 → 触发同一条判定 → 看托盘图标有没有加上、窗口有没有被收走 → 再模拟左键把窗口叫回来，结果写进 `rbtray-selftest.txt` |
 
-`--selftest` 的 `in_tray=true` / `window_hidden=true` 就是「右键能收图标」的铁证；哪一步断了，文件里对应那行会写失败原因。
+`--selftest` 的 `in_tray=true` / `window_hidden=true` / `restore_v4=true` / `restore_legacy=true` 就是整条链路的铁证；哪一步断了，文件里对应那行会写失败原因。
+
+托盘回调流水账在 exe 同目录 `rbtray-tray.log`：每次点图标记一行 `uid` / `ev` / 窗口标题，超过 64KB 自动重来。点了没反应时先看这个文件——没有新行就是系统没把点击送达，有行就是事件号没认出来（现在任何非右键事件都当左键还原）。
 
 ## 为什么是两个产物
 
