@@ -44,20 +44,25 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 let shift = ((GetKeyState(VK_SHIFT as i32) as u16) & 0x8000) != 0;
                 let hit = info.wHitTestCode == HTMINBUTTON
                     || (info.wHitTestCode == HTCAPTION && shift);
-                if msg == WM_NCRBUTTONDOWN && hit {
-                    LAST_HIT = info.hwnd;
-                    return 1;
-                } else if msg == WM_NCRBUTTONUP && hit {
-                    // 按下和抬起要落在同一个窗口上，否则算误触
-                    if info.hwnd == LAST_HIT {
+                if hit {
+                    if msg == WM_NCRBUTTONDOWN {
+                        // 按下就收，和原版一致：吞掉之后系统不会再送抬起
+                        LAST_HIT = info.hwnd;
                         let top = main_window();
                         if !top.is_null() {
                             PostMessageW(top, WM_ADDTRAY, 0, info.hwnd as isize);
                         }
+                    } else if info.hwnd != LAST_HIT {
+                        // 抬起落在别的窗口上算误触，先前的动作已经发生，这里只收拾状态
                     }
-                    LAST_HIT = std::ptr::null_mut();
+                    LAST_HIT = if msg == WM_NCRBUTTONUP {
+                        std::ptr::null_mut()
+                    } else {
+                        LAST_HIT
+                    };
                     return 1;
-                } else {
+                }
+                if msg == WM_NCRBUTTONUP {
                     LAST_HIT = std::ptr::null_mut();
                 }
             }

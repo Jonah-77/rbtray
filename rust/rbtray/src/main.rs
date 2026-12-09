@@ -10,14 +10,16 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateBitmap, DeleteObject, COLOR_WINDOW, HBRUSH,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_DOWN,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW,
+    NIM_SETVERSION, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -37,6 +39,10 @@ const IDM_ABOUT: usize = 0x1004;
 const CLOSE_POLL_TIMER: usize = 0x2000;
 const CLOSE_POLL_MS: u32 = 200;
 const CLOSE_POLL_MAX: i32 = 150; // 上限 30 秒
+
+/// NOTIFYICON_VERSION_4 的回调事件号（避免依赖外壳头里的宏）
+const NIN_SELECT_V4: u32 = 0x0400;
+const NIN_KEYSELECT_V4: u32 = 0x0401;
 
 struct State {
     hlib: HMODULE,
@@ -123,7 +129,64 @@ unsafe fn window_icon(hwnd: HWND) -> HICON {
     if !cls_big.is_null() {
         return cls_big;
     }
+    if !APP_ICON.is_null() {
+        return APP_ICON;
+    }
     LoadIconW(std::ptr::null_mut(), IDI_WINLOGO as usize as *const u16)
+}
+
+// ── 图标：运行时画一张，免得依赖资源文件 ─────────────────────────────
+
+static mut APP_ICON: HICON = std::ptr::null_mut();
+/// 实际注册成功的热键（Ctrl+Alt+↓ 被占用时退到 Ctrl+Alt+M）
+static mut HOTKEY_LABEL: &str = "";
+const ICON_PX: i32 = 32;
+
+fn in_round_rect(x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {
+    let cx = x.clamp(r, w - 1 - r);
+    let cy = y.clamp(r, h - 1 - r);
+    let dx = (x - cx) as f32;
+    let dy = (y - cy) as f32;
+    dx * dx + dy * dy <= (r * r) as f32
+}
+
+/// 深蓝圆角方块 + 白色下箭头（「收进托盘」的意思）。
+unsafe fn make_icon() -> HICON {
+    let w = ICON_PX;
+    let h = ICON_PX;
+    let mut pixels = vec![0u32; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            if !in_round_rect(x, y, w, h, 7) {
+                continue;
+            }
+            let mut color: u32 = 0xFFD9_7A2B; // BGRA: 蓝底
+            let stem = (13..=18).contains(&x) && (7..=17).contains(&y);
+            let head = (17..=26).contains(&y) && {
+                let half = (y - 17 + 2).min(10);
+                (16 - half..=16 + half).contains(&x)
+            };
+            if stem || head {
+                color = 0xFFFF_FFFF; // 白
+            }
+            // CreateBitmap 的位图是自下而上存的
+            pixels[((h - 1 - y) * w + x) as usize] = color;
+        }
+    }
+
+    let color = CreateBitmap(w, h, 1, 32, pixels.as_ptr() as *const c_void);
+    if color.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mask = CreateBitmap(w, h, 1, 1, std::ptr::null());
+    let mut ii: ICONINFO = std::mem::zeroed();
+    ii.fIcon = 1;
+    ii.hbmColor = color;
+    ii.hbmMask = mask;
+    let icon = CreateIconIndirect(&ii);
+    let _ = DeleteObject(color);
+    let _ = DeleteObject(mask);
+    icon
 }
 
 unsafe fn nid(slot: usize) -> NOTIFYICONDATAW {
@@ -146,10 +209,8 @@ unsafe fn add_to_tray(slot: usize) -> bool {
     if Shell_NotifyIconW(NIM_ADD, &n) == 0 {
         return false;
     }
-    if Shell_NotifyIconW(NIM_SETVERSION, &n) == 0 {
-        Shell_NotifyIconW(NIM_DELETE, &n);
-        return false;
-    }
+    // 版本协商失败不算致命：回调那边两种参数布局都认
+    let _ = Shell_NotifyIconW(NIM_SETVERSION, &n);
     true
 }
 
@@ -202,7 +263,12 @@ unsafe fn minimize_to_tray(hwnd: HWND) {
 }
 
 unsafe fn restore_from_tray(hwnd: HWND) {
-    ShowWindow(hwnd, SW_SHOW);
+    // 被最小化的用 SW_RESTORE；直接 SW_SHOW 会留下一个「还最小化着」的任务栏按钮
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        ShowWindow(hwnd, SW_SHOW);
+    }
     SetForegroundWindow(hwnd);
     remove_window_from_tray(hwnd);
 }
@@ -295,12 +361,20 @@ unsafe fn execute_menu() {
 }
 
 unsafe fn show_about() {
-    let body = "RBTray 5.0（Rust 重写）\n\n\
-                标题栏右键 → 收进托盘；按住 Shift 右键标题栏同效。\n\
-                Ctrl+Alt+↓ 把当前窗口收进托盘。\n\
-                托盘图标左键还原，右键出菜单。\n\n\
-                许可证：GPL-2.0-or-later";
-    msgbox(body, MB_ICONINFORMATION);
+    let hk = if HOTKEY_LABEL.is_empty() {
+        "（热键被占用，未启用）"
+    } else {
+        HOTKEY_LABEL
+    };
+    let body = format!(
+        "RBTray 5.0（Rust 重写）\n\n\
+         右键点击窗口的最小化按钮 → 收进托盘\n\
+         按住 Shift 右键点击标题栏 → 同上\n\
+         {hk} → 把前台窗口收进托盘\n\n\
+         托盘图标左键还原，右键出菜单。\n\n\
+         许可证：GPL-2.0-or-later"
+    );
+    msgbox(&body, MB_ICONINFORMATION);
 }
 
 // ── 主窗口消息 ───────────────────────────────────────────────────────
@@ -339,25 +413,37 @@ unsafe extern "system" fn hook_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_TRAYCMD => {
-            let slot = wp;
-            let ev = lp as u32;
+            // VERSION 4 把 uID 放在 LOWORD、事件放在 HIWORD，坐标塞进 lParam；
+            // 旧协议才是 wParam=uID、lParam=消息。两种都认，免得版本协商失败就全哑。
+            let lo = (wp & 0xFFFF) as usize;
+            let hi = ((wp >> 16) & 0xFFFF) as u32;
+            let (slot, ev) = if hi != 0 {
+                (lo, hi)
+            } else {
+                (wp as usize, lp as u32)
+            };
             if slot < MAXTRAYITEMS {
                 let target = st().items[slot];
-                if ev == NIN_SELECT as u32 {
+                if target.is_null() {
+                    return 0;
+                }
+                if ev == NIN_SELECT_V4 || ev == NIN_KEYSELECT_V4 {
                     restore_from_tray(target);
-                } else if ev == WM_CONTEXTMENU {
+                } else if ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP {
                     st().for_menu = target;
                     execute_menu();
-                } else if ev == WM_MOUSEMOVE {
-                    refresh_in_tray(target);
                 }
             }
             0
         }
         WM_HOTKEY => {
+            // 不再要求窗口有最小化按钮：对话框、无边框窗口也该能收
             let fg = GetForegroundWindow();
-            if !fg.is_null() && (GetWindowLongPtrW(fg, GWL_STYLE) as u32) & WS_MINIMIZEBOX != 0 {
-                minimize_to_tray(fg);
+            if !fg.is_null() && fg != st().hwnd {
+                let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+                if style & WS_CHILD == 0 {
+                    minimize_to_tray(fg);
+                }
             }
             0
         }
@@ -463,6 +549,48 @@ unsafe fn run_diag() {
     }
 
     let target = exe_dir().join("rbtray-diag.txt");
+
+    // 热键：Ctrl+Alt+↓ 常被显卡驱动（旋转屏幕）占掉，这里如实报结果
+    let probe_cls = wide("RBTrayDiagProbe");
+    let mut wc: WNDCLASSW = std::mem::zeroed();
+    wc.lpfnWndProc = Some(DefWindowProcW);
+    wc.hInstance = GetModuleHandleW(std::ptr::null());
+    wc.lpszClassName = probe_cls.as_ptr();
+    let registered = RegisterClassW(&wc) != 0;
+    let probe = if registered {
+        CreateWindowExW(
+            0,
+            probe_cls.as_ptr(),
+            probe_cls.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            wc.hInstance,
+            std::ptr::null(),
+        )
+    } else {
+        std::ptr::null_mut()
+    };
+    let (hk_ok, hk_err) = if probe.is_null() {
+        (false, GetLastError())
+    } else {
+        let ok = RegisterHotKey(probe, 1, MOD_ALT | MOD_CONTROL, VK_DOWN as u32) != 0;
+        let err = if ok { 0 } else { GetLastError() };
+        if ok {
+            UnregisterHotKey(probe, 1);
+        }
+        DestroyWindow(probe);
+        (ok, err)
+    };
+    if registered {
+        UnregisterClassW(probe_cls.as_ptr(), wc.hInstance);
+    }
+    out.push_str(&format!("hotkey_ctrl_alt_down_ok={hk_ok}\nhotkey_error={hk_err}\n"));
+
     let _ = std::fs::write(&target, &out);
     msgbox(
         &format!("自检结果已写到：\n{}", target.display()),
@@ -556,6 +684,8 @@ fn main() {
         wc.lpfnWndProc = Some(hook_wnd_proc);
         wc.hInstance = hinst;
         wc.hbrBackground = (COLOR_WINDOW + 1) as HBRUSH;
+        APP_ICON = make_icon();
+        wc.hIcon = APP_ICON;
         wc.lpszClassName = cls.as_ptr();
         if RegisterClassW(&wc) == 0 {
             msgbox("注册窗口类失败", MB_ICONERROR);
@@ -585,12 +715,19 @@ fn main() {
         let taskbar = wide("TaskbarCreated");
         st().taskbar_created = RegisterWindowMessageW(taskbar.as_ptr());
 
-        let hotkey_ok =
-            RegisterHotKey(hwnd, 0, MOD_ALT | MOD_CONTROL, VK_DOWN as u32) != 0;
-        if !hotkey_ok {
+        // Ctrl+Alt+↓ 常被显卡驱动占用，失败就退到 Ctrl+Alt+M
+        let mut hotkey_label = "";
+        for (label, vk) in [("Ctrl+Alt+↓", VK_DOWN as u32), ("Ctrl+Alt+M", 0x4D)] {
+            if RegisterHotKey(hwnd, 0, MOD_ALT | MOD_CONTROL, vk) != 0 {
+                hotkey_label = label;
+                break;
+            }
+        }
+        HOTKEY_LABEL = hotkey_label;
+        if hotkey_label.is_empty() {
             msgbox(
-                "注册热键失败（Ctrl+Alt+↓ 可能已被占用）",
-                MB_ICONERROR,
+                "注册热键失败：Ctrl+Alt+↓ 与 Ctrl+Alt+M 都被占用。\n\n托盘右键与标题栏右键仍可用。",
+                MB_ICONWARNING,
             );
         }
 
@@ -600,7 +737,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        if hotkey_ok {
+        if !HOTKEY_LABEL.is_empty() {
             UnregisterHotKey(hwnd, 0);
         }
         let _ = msg.wParam;
