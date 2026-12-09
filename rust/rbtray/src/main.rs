@@ -58,6 +58,21 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 主程序所在目录：DLL 必须和 exe 放在一起，不能靠 PATH 碰运气。
+fn exe_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn dll_path() -> std::path::PathBuf {
+    exe_dir().join("RBHook.dll")
+}
+
+/// SetWindowsHookEx 的失败码：注册失败时要原样报出来，不然只能靠猜。
+static mut HOOK_ERR: u32 = 0;
+
 fn msgbox(text: &str, icon: u32) {
     unsafe {
         let t = wide(text);
@@ -384,9 +399,14 @@ unsafe fn register_hook() -> bool {
     match get_export(b"RegisterHook\0") {
         Some(p) => {
             let f: HookFn = std::mem::transmute(p);
-            f(st().hlib) != 0
+            let ok = f(st().hlib) != 0;
+            HOOK_ERR = if ok { 0 } else { GetLastError() };
+            ok
         }
-        None => false,
+        None => {
+            HOOK_ERR = GetLastError();
+            false
+        }
     }
 }
 
@@ -400,6 +420,54 @@ unsafe fn unregister_hook() {
     }
     FreeLibrary(st().hlib);
     st().hlib = std::ptr::null_mut();
+}
+
+// ── 自检 ─────────────────────────────────────────────────────────────
+
+/// `--diag`：不建窗口、不驻留，只把加载与挂钩的真实错误码写成一份文本。
+unsafe fn run_diag() {
+    let dll = dll_path();
+    let mut out = String::new();
+    out.push_str(&format!("arch={}\n", std::env::consts::ARCH));
+    out.push_str(&format!(
+        "exe={}\n",
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    ));
+    out.push_str(&format!("dll={}\nexists={}\n", dll.display(), dll.exists()));
+    if let Ok(m) = std::fs::metadata(&dll) {
+        out.push_str(&format!("dll_bytes={}\n", m.len()));
+    }
+
+    let dllw = wide(&dll.to_string_lossy());
+    let hlib = LoadLibraryW(dllw.as_ptr());
+    let load_err = GetLastError();
+    out.push_str(&format!("LoadLibrary_ok={}\nload_error={}\n", !hlib.is_null(), load_err));
+
+    if !hlib.is_null() {
+        let reg = GetProcAddress(hlib, b"RegisterHook\0".as_ptr());
+        out.push_str(&format!("RegisterHook_export={}\n", reg.is_some()));
+        if let Some(fp) = reg {
+            let f: HookFn = std::mem::transmute(fp as usize);
+            let ok = f(hlib);
+            out.push_str(&format!("RegisterHook_return={}\nhook_error={}\n", ok, GetLastError()));
+
+            if let Some(up) = GetProcAddress(hlib, b"UnRegisterHook\0".as_ptr()) {
+                let uf: UnhookFn = std::mem::transmute(up as usize);
+                uf();
+                out.push_str("UnRegisterHook=done\n");
+            }
+        }
+        FreeLibrary(hlib);
+    }
+
+    let target = exe_dir().join("rbtray-diag.txt");
+    let _ = std::fs::write(&target, &out);
+    msgbox(
+        &format!("自检结果已写到：\n{}", target.display()),
+        MB_ICONINFORMATION,
+    );
 }
 
 // ── 入口 ─────────────────────────────────────────────────────────────
@@ -416,6 +484,10 @@ fn main() {
             }
             if a == "--no-hook" {
                 use_hook = false;
+            }
+            if a == "--diag" {
+                run_diag();
+                return;
             }
         }
 
@@ -442,15 +514,40 @@ fn main() {
         ST = Box::into_raw(state);
 
         if use_hook {
-            let dll = wide("RBHook.dll");
-            let hlib = LoadLibraryW(dll.as_ptr());
+            let dll = dll_path();
+            if !dll.exists() {
+                msgbox(
+                    &format!(
+                        "找不到 {}\n\nRBHook.dll 必须和 RBTray.exe 放在同一个目录。",
+                        dll.display()
+                    ),
+                    MB_ICONERROR,
+                );
+                return;
+            }
+            let dllw = wide(&dll.to_string_lossy());
+            let hlib = LoadLibraryW(dllw.as_ptr());
             if hlib.is_null() {
-                msgbox("加载 RBHook.dll 失败。", MB_ICONERROR);
+                let e = GetLastError();
+                msgbox(
+                    &format!(
+                        "加载 RBHook.dll 失败（错误 {e}）。\n\n{}\n\n若错误是 193/126，多半是位数不对：32 位 exe 配 32 位 dll。",
+                        dll.display()
+                    ),
+                    MB_ICONERROR,
+                );
                 return;
             }
             st().hlib = hlib;
             if !register_hook() {
-                msgbox("安装鼠标钩子失败。", MB_ICONERROR);
+                let e = HOOK_ERR;
+                msgbox(
+                    &format!(
+                        "安装鼠标钩子失败（错误 {e}）。\n\nDLL: {}\n\n把这段错误码发我，能直接定位。",
+                        dll.display()
+                    ),
+                    MB_ICONERROR,
+                );
                 return;
             }
         }
