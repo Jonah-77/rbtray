@@ -13,11 +13,12 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_DOWN,
+    RegisterHotKey, UnregisterHotKey,
+ MOD_ALT, MOD_CONTROL, VK_DOWN,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NOTIFYICONDATAW,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -198,15 +199,23 @@ unsafe fn make_icon() -> HICON {
     )
 }
 
-/// 托盘回调流水账：只写一行，超过 64KB 就重来。排查「点了没反应」全靠它。
-unsafe fn log_tray_event(uid: usize, ev: u32) {
+/// 往托盘流水账里追加一行（超过 64KB 就重来）。
+unsafe fn log_tray_line(text: &str) {
     let f = exe_dir().join("rbtray-tray.log");
     if let Ok(meta) = std::fs::metadata(&f) {
         if meta.len() > 64 * 1024 {
             let _ = std::fs::remove_file(&f);
         }
     }
-    let slot = uid.wrapping_sub(1);
+    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        use std::io::Write;
+        let _ = fh.write_all(format!("{text}\n").as_bytes());
+    }
+}
+
+/// 托盘回调流水账：谁点的、事件号多少、对应哪个窗口。
+unsafe fn log_tray_event(uid: usize, ev: u32) {
+    let slot = uid;
     let name = if slot < MAXTRAYITEMS {
         let h = st().items[slot];
         if h.is_null() {
@@ -219,18 +228,20 @@ unsafe fn log_tray_event(uid: usize, ev: u32) {
     } else {
         String::from("(越界)")
     };
-    let line = format!("uid={uid} ev=0x{ev:04X} slot={slot} win={name}\n");
-    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
-        use std::io::Write;
-        let _ = fh.write_all(line.as_bytes());
-    }
+    let line = format!("uid={uid} ev=0x{ev:04X} slot={slot} win={name}");
+    log_tray_line(&line);
 }
+
+/// NOTIFYICONDATAW 的 V2 结构大小（到 dwInfoFlags 为止，952 字节）。
+/// 原版 C++ 就是按这个尺寸调的 Shell_NotifyIcon，照抄——用新版全尺寸结构时
+/// 有的外壳版本不会按我们期待的方式回推点击。
+const NID_V2_SIZE: u32 = 952;
 
 unsafe fn nid(slot: usize) -> NOTIFYICONDATAW {
     let mut n: NOTIFYICONDATAW = std::mem::zeroed();
-    n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    n.cbSize = NID_V2_SIZE;
     n.hWnd = st().hwnd;
-    n.uID = slot as u32 + 1; // 0 号在托盘里容易被当成「没有 id」，从 1 起
+    n.uID = slot as u32;
     n
 }
 
@@ -476,16 +487,19 @@ unsafe extern "system" fn hook_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             //   旧协议     → wParam = uID，lParam = 鼠标消息（WM_LBUTTONUP 之类）
             let lo = (wp & 0xFFFF) as usize;
             let hi = ((wp >> 16) & 0xFFFF) as u32;
-            let (uid, ev) = if hi != 0 {
+            // 原版是按「wParam=槽位、lParam=事件」走的；新版外壳可能给
+            // 「LOWORD(wParam)=槽位、HIWORD(wParam)=事件」。两种都认。
+            let known = (0x0400..=0x04FF).contains(&hi) || hi == WM_CONTEXTMENU;
+            let (uid, ev) = if hi != 0 && known {
                 (lo, hi)
             } else {
-                (wp as usize, lp as u32)
+                (wp, lp as u32)
             };
             TRAYCMD_RECV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TRAYCMD_LAST_EV.store(ev, std::sync::atomic::Ordering::Relaxed);
             log_tray_event(uid, ev);
-            let slot = uid.wrapping_sub(1); // uID 从 1 起
-            if uid != 0 && slot < MAXTRAYITEMS {
+            let slot = uid;
+            if slot < MAXTRAYITEMS {
                 let target = st().items[slot];
                 if target.is_null() {
                     return 0;
@@ -517,6 +531,10 @@ unsafe extern "system" fn hook_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_DESTROY => {
             for i in 0..MAXTRAYITEMS {
                 if !st().items[i].is_null() {
+                    // 必须先把图标撤掉：只还原窗口、不删图标，进程一退就留下
+                    // 一个长得一模一样的僵尸图标——点它永远没反应，很容易
+                    // 被误判成「托盘点击失效」。
+                    remove_from_tray(i);
                     restore_from_tray(st().items[i]);
                 }
             }
@@ -573,6 +591,85 @@ unsafe fn unregister_hook() {
     }
     FreeLibrary(st().hlib);
     st().hlib = std::ptr::null_mut();
+}
+
+/// `--traydemo`：只挂一个自己的图标然后停住，方便对着屏幕看它到底落在托盘的哪个位置。
+unsafe fn run_traydemo() {
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let cls = wide(NAME);
+    let mut wc: WNDCLASSW = std::mem::zeroed();
+    wc.lpfnWndProc = Some(hook_wnd_proc);
+    wc.hInstance = hinst;
+    wc.hIcon = make_icon();
+    APP_ICON = wc.hIcon;
+    wc.lpszClassName = cls.as_ptr();
+    RegisterClassW(&wc);
+    let hwnd = CreateWindowExW(
+        0,
+        cls.as_ptr(),
+        cls.as_ptr(),
+        WS_OVERLAPPED,
+        0,
+        0,
+        0,
+        0,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    let state = Box::new(State {
+        hlib: std::ptr::null_mut(),
+        hwnd,
+        items: [std::ptr::null_mut(); MAXTRAYITEMS],
+        for_menu: std::ptr::null_mut(),
+        close_pending: 0,
+        close_ticks: 0,
+        taskbar_created: 0,
+    });
+    ST = Box::into_raw(state);
+
+    let mut n = nid(0);
+    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    n.uCallbackMessage = WM_TRAYCMD;
+    n.hIcon = wc.hIcon;
+    let tip = wide("RBTray 演示");
+    for i in 0..tip.len().min(127) {
+        n.szTip[i] = tip[i];
+    }
+    st().items[0] = hwnd;
+    let added = Shell_NotifyIconW(NIM_ADD, &n);
+    n.Anonymous.uVersion = 4;
+    let ver = Shell_NotifyIconW(NIM_SETVERSION, &n);
+
+    let mut ident: NOTIFYICONIDENTIFIER = std::mem::zeroed();
+    ident.cbSize = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+    ident.hWnd = hwnd;
+    ident.uID = 1;
+    let mut r: RECT = std::mem::zeroed();
+    let rect_ok = Shell_NotifyIconGetRect(&ident, &mut r);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "arch={} add={added} setversion={ver} rect_ok={rect_ok} rect={},{},{},{}\n",
+        std::env::consts::ARCH, r.left, r.top, r.right, r.bottom
+    ));
+    out.push_str(&format!("screen={}x{}\n", GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)));
+    let _ = std::fs::write(exe_dir().join("rbtray-traydemo.txt"), &out);
+
+    // 停 20 秒，够外面截图
+    let start = std::time::Instant::now();
+    let mut msg: MSG = std::mem::zeroed();
+    while start.elapsed() < std::time::Duration::from_secs(20) {
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Shell_NotifyIconW(NIM_DELETE, &n);
+    DestroyWindow(hwnd);
+    UnregisterClassW(cls.as_ptr(), hinst);
 }
 
 // ── 自测：真的右键一次最小化按钮 ─────────────────────────────────────
@@ -787,9 +884,99 @@ unsafe fn run_selftest() -> String {
     log.push_str(&format!("in_tray={in_tray}\n"));
     log.push_str(&format!("window_hidden={}\n", IsWindowVisible(target) == 0));
 
+    // 真点一次自己刚加的托盘图标：先量位置，再确认落点下面是哪个类名的窗口
+    if in_tray {
+        let mut ident: NOTIFYICONIDENTIFIER = std::mem::zeroed();
+        ident.cbSize = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+        ident.hWnd = main;
+        ident.uID = 0;
+        let mut r: RECT = std::mem::zeroed();
+        if Shell_NotifyIconGetRect(&ident, &mut r) != 0 {
+            log.push_str("tray_rect_failed\n");
+        } else {
+            let cx = (r.left + r.right) / 2;
+            let cy = (r.top + r.bottom) / 2;
+            let under = WindowFromPoint(POINT { x: cx, y: cy });
+            let mut cbuf = [0u16; 128];
+            let n = if under.is_null() {
+                0
+            } else {
+                GetClassNameW(under, cbuf.as_mut_ptr(), 128)
+            };
+            let cname = String::from_utf16_lossy(&cbuf[..n.max(0) as usize]);
+
+            // 本机物理光标被接管着，SetCursorPos/SendInput 都动不了，
+            // 改成把鼠标消息直接投给图标落点下面那个窗口（就是任务栏上的
+            // 托盘按钮），Explorer 收到的效果和真点一下等价。
+            let click_hwnd = if under.is_null() { main } else { under };
+            let mut wr: RECT = std::mem::zeroed();
+            GetWindowRect(click_hwnd, &mut wr);
+            let cpt = POINT {
+                x: cx - wr.left,
+                y: cy - wr.top,
+            };
+            let before = TRAYCMD_RECV.load(std::sync::atomic::Ordering::Relaxed);
+            let mk = ((cpt.y as isize) << 16) | (cpt.x as isize & 0xFFFF);
+            PostMessageW(click_hwnd, WM_LBUTTONDOWN, 0x0001, mk as LPARAM);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            PostMessageW(click_hwnd, WM_LBUTTONUP, 0, mk as LPARAM);
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(1200) {
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let after = TRAYCMD_RECV.load(std::sync::atomic::Ordering::Relaxed);
+            log.push_str(&format!(
+                "tray_rect={},{},{},{} under={cname} posted_cb={} restored={}\n",
+                r.left,
+                r.top,
+                r.right,
+                r.bottom,
+                after - before,
+                IsWindowVisible(target) != 0
+            ));
+        }
+    }
+
+    // 外壳能不能把消息送到我们窗口？气球提示由外壳自己触发回调
+    // （NIN_BALLOONSHOW / NIN_BALLOONTIMEOUT），不需要人手点，
+    // 所以这一项就等于端到端投递测试。
+    if in_tray {
+        let mut n = nid(0);
+        n.uFlags = NIF_INFO;
+        n.Anonymous.uVersion = 4;
+        n.dwInfoFlags = NIIF_INFO;
+        let title: Vec<u16> = "RBTray".encode_utf16().collect();
+        let body: Vec<u16> = "托盘投递自检".encode_utf16().collect();
+        unsafe {
+            let p = std::ptr::addr_of_mut!(n.szInfoTitle) as *mut u16;
+            std::ptr::copy_nonoverlapping(title.as_ptr(), p, title.len());
+            let p2 = std::ptr::addr_of_mut!(n.szInfo) as *mut u16;
+            std::ptr::copy_nonoverlapping(body.as_ptr(), p2, body.len());
+        }
+        let modi = Shell_NotifyIconW(NIM_MODIFY, &n) != 0;
+        let base = TRAYCMD_RECV.load(std::sync::atomic::Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(4000) {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let got = TRAYCMD_RECV.load(std::sync::atomic::Ordering::Relaxed) - base;
+        log.push_str(&format!(
+            "balloon_modify={modi} balloon_cb={got} last_ev=0x{:04X}\n",
+            TRAYCMD_LAST_EV.load(std::sync::atomic::Ordering::Relaxed)
+        ));
+    }
+
     // 托盘回调：两种参数布局各模拟一次，必须都能把窗口叫回来
     if in_tray {
-        let sel = ((NIN_SELECT_V4 as usize) << 16) | 1; // VERSION 4：LOWORD=uID, HIWORD=事件
+        let sel = ((NIN_SELECT_V4 as usize) << 16) | 0; // VERSION 4：LOWORD=uID, HIWORD=事件
         SendMessageW(main, WM_TRAYCMD, sel as WPARAM, 0);
         log.push_str(&format!(
             "restore_v4={} traycmd={}\n",
@@ -810,7 +997,7 @@ unsafe fn run_selftest() -> String {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         if index_of(&st().items, target).is_some() {
-            SendMessageW(main, WM_TRAYCMD, 1, WM_LBUTTONUP as LPARAM);
+            SendMessageW(main, WM_TRAYCMD, 0, WM_LBUTTONUP as LPARAM);
             log.push_str(&format!(
                 "restore_legacy={} last_ev=0x{:04X} version_ok={}\n",
                 IsWindowVisible(target) != 0,
@@ -924,7 +1111,16 @@ unsafe fn run_diag() {
 
 // ── 入口 ─────────────────────────────────────────────────────────────
 
+extern "system" {
+    fn SetProcessDPIAware() -> i32;
+}
+
 fn main() {
+    // 高 DPI 下不做感知会让窗口坐标被虚拟化，
+    // 托盘图标矩形和 WindowFromPoint 对不上，自测直接失效。
+    unsafe {
+        SetProcessDPIAware();
+    }
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let args: Vec<String> = std::env::args().collect();
@@ -936,6 +1132,10 @@ fn main() {
             }
             if a == "--no-hook" {
                 use_hook = false;
+            }
+            if a == "--traydemo" {
+                run_traydemo();
+                return;
             }
             if a == "--diag" {
                 run_diag();
@@ -955,15 +1155,30 @@ fn main() {
         if !existing.is_null() {
             if should_exit {
                 SendMessageW(existing, WM_CLOSE, 0, 0);
-            } else {
-                msgbox("RBTray 已在运行中。", MB_ICONINFORMATION);
+                return;
             }
-            return;
+            // 换新版本时最容易被旧进程挡住：旧进程占着钩子和托盘图标，
+            // 新进程只能报「已在运行中」然后退出，用户看到的还是旧图标。
+            // 这里直接接替：让旧实例关掉，等它真的没了再继续。
+            log_tray_line("start: takeover existing instance");
+            SendMessageW(existing, WM_CLOSE, 0, 0);
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_secs(3) {
+                if FindWindowW(cls.as_ptr(), cls.as_ptr()).is_null() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            log_tray_line(&format!(
+                "takeover done in {}ms",
+                t0.elapsed().as_millis()
+            ));
         }
         // --exit 时没有实例在跑，就没有可关的东西，别顺手起一个新的
         if should_exit {
             return;
         }
+        log_tray_line("start: new instance");
 
         let state = Box::new(State {
             hlib: std::ptr::null_mut(),
@@ -1027,6 +1242,8 @@ fn main() {
             return;
         }
 
+        // 外形要和原版一致：标准的、有正常尺寸的顶层窗口，只是一直不显示。
+        // 和原版完全一致：0×0 的 WS_OVERLAPPED 顶层窗口，只是用来收托盘回调
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),

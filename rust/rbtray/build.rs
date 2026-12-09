@@ -60,8 +60,8 @@ fn main() {
     let script = format!(
         "1 ICON \"{ico_posix}\"\n\
          1 VERSIONINFO\n\
-         FILEVERSION 5,0,0,0\n\
-         PRODUCTVERSION 5,0,0,0\n\
+         FILEVERSION 5,0,1,0\n\
+         PRODUCTVERSION 5,0,1,0\n\
          FILEOS 0x4\n\
          FILETYPE 0x1\n\
          BEGIN\n\

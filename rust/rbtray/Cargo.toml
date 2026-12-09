@@ -1,6 +1,6 @@
 [package]
 name = "rbtray"
-version = "5.0.0"
+version = "5.0.1"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "把窗口收进系统托盘的小工具：标题栏右键或 Ctrl+Alt+下箭头"
