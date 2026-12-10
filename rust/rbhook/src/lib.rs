@@ -18,6 +18,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const NAME: &str = "RBTrayHook";
 const WM_ADDTRAY: u32 = 0x0401;
 const WM_REFRTRAY: u32 = 0x0403;
+/// 托盘区域被点了一下：wParam = 鼠标消息，lParam = 屏幕坐标（x 低 16 位）。
+/// Windows 11 的新任务栏并不总把自己的托盘图标点击转成 WM_TRAYCMD 送回来，
+/// 所以这里由钩子直接盯着托盘区的点击，交给主程序自己判断点没点到自家的图标。
+const WM_TRAYHIT: u32 = 0x0405;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 static HOOK_HITS: AtomicU32 = AtomicU32::new(0);
@@ -46,16 +50,63 @@ pub unsafe extern "C" fn HandleHit(msg: u32, hwnd: HWND, hitcode: u32, shift: BO
     if !hit {
         return 0;
     }
+    // 原版逻辑：按下只记窗口并吞掉，抬起且是同一个窗口才真的收进托盘。
+    // 这样拖动/误按都不会收窗口，系统也不会弹出标题栏菜单。
     if msg == WM_NCRBUTTONDOWN {
-        // 按下就收，和原版一致：吞掉之后系统不会再送抬起
         LAST_HIT = hwnd;
-        let top = main_window();
-        if !top.is_null() {
-            PostMessageW(top, WM_ADDTRAY, 0, hwnd as isize);
+        return 1;
+    }
+    if msg == WM_NCRBUTTONUP {
+        if LAST_HIT == hwnd {
+            let top = main_window();
+            if !top.is_null() {
+                PostMessageW(top, WM_ADDTRAY, 0, hwnd as isize);
+            }
         }
+        LAST_HIT = std::ptr::null_mut();
         return 1;
     }
     0
+}
+
+/// 排查用：把钩子看到的东西记到 %TEMP%\rbtray-hook.log（点一次写一行）。
+unsafe fn hook_trace(msg: u32, a: i32, b: i32, flag: bool) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("rbtray-hook.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 256 * 1024 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "msg=0x{msg:04X} a={a} b={b} flag={flag}");
+    }
+}
+
+/// 点在不在任务栏那条带子上。
+///
+/// 不能看窗口类名：Win11 的托盘是 XAML 岛，点在图标上的命中窗口是
+/// `Windows.UI.Core.CoreWindow` 之类，顶层根本不是 `Shell_TrayWnd`。
+/// 所以直接拿任务栏窗口的屏幕矩形做几何判断，稳。
+unsafe fn on_taskbar(pt: POINT) -> bool {
+    for class in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let mut cls: [u16; 32] = [0; 32];
+        for (i, c) in class.encode_utf16().enumerate() {
+            cls[i] = c;
+        }
+        let h = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if h.is_null() {
+            continue;
+        }
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(h, &mut r) == 0 {
+            continue;
+        }
+        if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
+            return true;
+        }
+    }
+    false
 }
 
 /// 标题栏右键：命中最小化按钮，或 Shift + 标题栏。
@@ -68,17 +119,37 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         LAST_CODE.store(info.wHitTestCode as u32, Ordering::Relaxed);
         LAST_HWND.store(info.hwnd as u32, Ordering::Relaxed);
         if msg == WM_NCRBUTTONDOWN || msg == WM_NCRBUTTONUP {
+            hook_trace(msg, info.wHitTestCode as i32, info.hwnd as i32, true);
             if info.wHitTestCode != HTCLIENT {
                 let shift = ((GetKeyState(VK_SHIFT as i32) as u16) & 0x8000) != 0;
                 if HandleHit(msg, info.hwnd, info.wHitTestCode as u32, shift as BOOL) != 0 {
                     return 1;
                 }
-                if msg == WM_NCRBUTTONUP {
-                    LAST_HIT = std::ptr::null_mut();
-                }
+                // 没点中最小化按钮（右键点在别处）就别留着上次的记录
+                LAST_HIT = std::ptr::null_mut();
             }
         } else if msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP {
             LAST_HIT = std::ptr::null_mut();
+        }
+
+        // 托盘区的左/右键：自己报给主程序，不指望外壳替我们转。
+        // 按下与抬起都报：按下时的图标位置才是用户看到的位置（点一下可能
+        // 让外壳弹出/收起溢出面板，抬起时位置已经变了）。
+        if msg == WM_LBUTTONDOWN
+            || msg == WM_LBUTTONUP
+            || msg == WM_RBUTTONDOWN
+            || msg == WM_RBUTTONUP
+        {
+            let ok = on_taskbar(info.pt);
+            hook_trace(msg, info.pt.x, info.pt.y, ok);
+            if ok {
+                let top = main_window();
+                if !top.is_null() {
+                    let packed = ((info.pt.y as usize) << 16) | (info.pt.x as usize & 0xFFFF);
+                    let sent = PostMessageW(top, WM_TRAYHIT, msg as WPARAM, packed as LPARAM);
+                    hook_trace(msg, top as i32, sent as i32, true);
+                }
+            }
         }
     }
     CallNextHookEx(H_MOUSE_RAW, code, wparam, lparam)

@@ -11,7 +11,7 @@ use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey,
  MOD_ALT, MOD_CONTROL, VK_DOWN,
@@ -21,11 +21,17 @@ use windows_sys::Win32::UI::Shell::{
     NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+};
 
 const NAME: &str = "RBTrayHook";
 const MAXTRAYITEMS: usize = 64;
 
 const WM_ADDTRAY: u32 = 0x0401;
+// 钩子在托盘区抓到的点击（见 RBHook.dll）
+const WM_TRAYHIT: u32 = 0x0405;
 
 // 自测计数：右键链路每一步各走了几次
 static ADDTRAY_RECV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -151,6 +157,25 @@ static mut APP_ICON: HICON = std::ptr::null_mut();
 /// 实际注册成功的热键（Ctrl+Alt+↓ 被占用时退到 Ctrl+Alt+M）
 static mut HOTKEY_LABEL: &str = "";
 
+// 托盘图标协议版本。原版 C++ 用的是 NOTIFYICON_VERSION == 3：
+// wParam = 图标 uID，lParam = 事件（NIN_SELECT / WM_CONTEXTMENU / WM_MOUSEMOVE）。
+// 我们照抄原版，默认 3；--ver=N 可现场改（0 = 不调 NIM_SETVERSION）。
+static mut ICON_VER: u32 = 3;
+
+// 最近一次由本地命中的托盘点击，用来压掉外壳随后送来的同一击
+static mut LAST_LOCAL_TRAY: Option<std::time::Instant> = None;
+/// 托盘按下时点在哪个槽位上（抬起时据此动手）
+static mut HIT_DOWN: Option<usize> = None;
+/// 「把图标设成常显」只尝试一次
+static mut PROMOTE_DONE: bool = false;
+/// 托盘点击是否由钩子自己判定并动手。默认关：Win11 溢出面板里，
+/// Shell_NotifyIconGetRect 给回的是溢出箭头的位置，钩子会把「点小三角」错认成
+/// 「点我们的图标」，所以托盘一律交给外壳回调（原版逻辑）。--hooktray 才开。
+static mut HOOK_TRAY_ENABLED: bool = false;
+/// 是否在启动时把图标提到可见区。默认关闭：Win11 把第三方图标收进
+/// 托盘小三角（溢出面板）是正常形态，不该擅自改动系统设置。--promote 才开。
+static mut PROMOTE_ON_START: bool = false;
+
 const ORIGINAL_ICO: &[u8] = include_bytes!("../../../RBTray.ico");
 
 /// 从 .ico 容器里挑最大的一张，交给 CreateIconFromResourceEx 变成 HICON。
@@ -237,6 +262,122 @@ unsafe fn log_tray_event(uid: usize, ev: u32) {
 /// 有的外壳版本不会按我们期待的方式回推点击。
 const NID_V2_SIZE: u32 = 952;
 
+/// 把自己在 Win11「任务栏托盘」里的图标设为常显（IsPromoted = 1）。
+///
+/// Win11 默认把第三方托盘图标塞进「隐藏的图标」溢出面板里：那里的图标点下去
+/// 外壳不发回调，用户看到的就是「程序没有图标 / 点了没反应」。这里改的是
+/// 本程序自己的那条 NotifyIconSettings 记录（按 exe 路径匹配），只动自己，
+/// 不碰别人的图标。
+///
+/// 返回：0 = 还没找到自己的记录（外壳还没写），1 = 已常显，2 = 刚改成常显。
+unsafe fn promote_icon_once() -> u32 {
+    let mut path = [0u16; 1024];
+    let n = GetModuleFileNameW(std::ptr::null_mut(), path.as_mut_ptr(), path.len() as u32) as usize;
+    if n == 0 {
+        return 0;
+    }
+    let me = String::from_utf16_lossy(&path[..n]).to_lowercase();
+
+    let root = wide("Control Panel\\NotifyIconSettings");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    if RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        root.as_ptr(),
+        0,
+        KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE,
+        &mut hkey,
+    ) != 0
+    {
+        return 0;
+    }
+
+    let want = wide("ExecutablePath");
+    let promote = wide("IsPromoted");
+    let mut changed = false;
+    let mut found = false;
+    let mut idx = 0u32;
+    loop {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        let rc = RegEnumKeyExW(
+            hkey,
+            idx,
+            name.as_mut_ptr(),
+            &mut len,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if rc != 0 {
+            break;
+        }
+        idx += 1;
+        let mut sub: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            hkey,
+            name.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut sub,
+        ) != 0
+        {
+            continue;
+        }
+        let mut ty = 0u32;
+        let mut buf = [0u16; 1024];
+        let mut cb = (buf.len() * 2) as u32;
+        let ok = RegQueryValueExW(
+            sub,
+            want.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            buf.as_mut_ptr() as *mut u8,
+            &mut cb,
+        ) == 0;
+        if ok {
+            let chars = (cb as usize / 2).saturating_sub(1).min(buf.len());
+            let exe = String::from_utf16_lossy(&buf[..chars]).to_lowercase();
+            if exe == me {
+                found = true;
+                let mut cur = 0u32;
+                let mut cb2 = 4u32;
+                let has = RegQueryValueExW(
+                    sub,
+                    promote.as_ptr(),
+                    std::ptr::null(),
+                    &mut ty,
+                    &mut cur as *mut u32 as *mut u8,
+                    &mut cb2,
+                ) == 0;
+                if !has || cur != 1 {
+                    let one: u32 = 1;
+                    if RegSetValueExW(
+                        sub,
+                        promote.as_ptr(),
+                        0,
+                        REG_DWORD,
+                        &one as *const u32 as *const u8,
+                        4,
+                    ) == 0
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        RegCloseKey(sub);
+    }
+    RegCloseKey(hkey);
+    if changed {
+        2
+    } else if found {
+        1
+    } else {
+        0
+    }
+}
+
 unsafe fn nid(slot: usize) -> NOTIFYICONDATAW {
     let mut n: NOTIFYICONDATAW = std::mem::zeroed();
     n.cbSize = NID_V2_SIZE;
@@ -253,7 +394,7 @@ unsafe fn add_to_tray(slot: usize) -> bool {
     n.hIcon = window_icon(s.items[slot]);
     // x86 下 NOTIFYICONDATAW 是 packed(1)，取字段引用会触发未对齐错误，这里用裸指针写入
     GetWindowTextW(s.items[slot], std::ptr::addr_of_mut!(n.szTip) as *mut u16, 128);
-    n.Anonymous.uVersion = 4; // NOTIFYICON_VERSION_4
+    n.Anonymous.uVersion = ICON_VER;
     if n.hIcon.is_null() {
         ADD_NULLICON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -267,12 +408,52 @@ unsafe fn add_to_tray(slot: usize) -> bool {
             if Shell_NotifyIconW(NIM_SETVERSION, &n) != 0 {
                 VERSION_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            // 「图标常显」默认不动：Win11 把第三方图标放进溢出面板（托盘小三角）
+            // 是正常行为，只有显式 --promote 时才改（见 README）。
+            if !PROMOTE_DONE && PROMOTE_ON_START {
+                PROMOTE_DONE = true;
+                if promote_icon_once() == 2 {
+                    log_tray_line("promote: IsPromoted 0->1，重挂图标");
+                    Shell_NotifyIconW(NIM_DELETE, &n);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    if Shell_NotifyIconW(NIM_ADD, &n) != 0 {
+                        Shell_NotifyIconW(NIM_SETVERSION, &n);
+                    }
+                }
+            }
             return true;
         }
         ADD_ERR.store(GetLastError(), std::sync::atomic::Ordering::Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
     false
+}
+
+/// 屏幕坐标落在哪个槽位的托盘图标上（没点中返回 None）。
+unsafe fn tray_slot_at(x: i32, y: i32) -> Option<usize> {
+    let main = st().hwnd;
+    if main.is_null() {
+        return None;
+    }
+    for slot in 0..MAXTRAYITEMS {
+        if st().items[slot].is_null() {
+            continue;
+        }
+        let mut ident: NOTIFYICONIDENTIFIER = std::mem::zeroed();
+        ident.cbSize = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+        ident.hWnd = main;
+        ident.uID = slot as u32;
+        let mut r: RECT = std::mem::zeroed();
+        if Shell_NotifyIconGetRect(&ident, &mut r) != 0 {
+            continue;
+        }
+        // 图标矩形只有 48×48，手指/触控板落点常差几个像素，放宽 8px
+        const PAD: i32 = 8;
+        if x >= r.left - PAD && x < r.right + PAD && y >= r.top - PAD && y < r.bottom + PAD {
+            return Some(slot);
+        }
+    }
+    None
 }
 
 unsafe fn add_window_to_tray(hwnd: HWND) -> bool {
@@ -481,8 +662,63 @@ unsafe extern "system" fn hook_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             refresh_in_tray(lp as HWND);
             0
         }
+        WM_TRAYHIT => {
+            // 钩子在托盘区自己抓到的点击：坐标是屏幕坐标，按每个槽位的
+            // 图标矩形判断点没点中，点中了就自己干活，不等外壳回调。
+            let ev = wp as u32;
+            let x = (lp & 0xFFFF) as u16 as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let hit = tray_slot_at(x, y);
+            {
+                let mut ident: NOTIFYICONIDENTIFIER = std::mem::zeroed();
+                ident.cbSize = std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+                ident.hWnd = st().hwnd;
+                ident.uID = 0;
+                let mut r: RECT = std::mem::zeroed();
+                let rc = Shell_NotifyIconGetRect(&ident, &mut r);
+                log_tray_line(&format!(
+                    "HITDBG x={x} y={y} ev=0x{ev:04X} hit={hit:?} item0={} rect_rc={rc} r={},{}",
+                    !st().items[0].is_null(),
+                    r.left,
+                    r.top
+                ));
+            }
+            if !HOOK_TRAY_ENABLED {
+                return 0;
+            }
+            // 按下：记下这一下按在我们哪个图标上；抬起：用按下那一刻的结果动手。
+            // 点一下可能让外壳弹出溢出面板，抬起时坐标已经不在图标上了。
+            if ev == WM_LBUTTONDOWN || ev == WM_RBUTTONDOWN {
+                HIT_DOWN = hit;
+                return 0;
+            }
+            let slot = match HIT_DOWN.take().or(hit) {
+                Some(s) => s,
+                None => return 0,
+            };
+            {
+                log_tray_event(slot, ev);
+                TRAYCMD_RECV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TRAYCMD_LAST_EV.store(ev, std::sync::atomic::Ordering::Relaxed);
+                LAST_LOCAL_TRAY = Some(std::time::Instant::now());
+                let target = st().items[slot];
+                if ev == WM_RBUTTONUP {
+                    st().for_menu = target;
+                    execute_menu();
+                } else {
+                    restore_from_tray(target);
+                }
+            }
+            0
+        }
         WM_TRAYCMD => {
-            // 两种布局都认：
+            // 外壳也可能自己把点击送过来；刚由本地命中处理过的 300ms 内
+            // 再来一次就是同一下点击，别把菜单弹两遍。
+            if let Some(t) = LAST_LOCAL_TRAY {
+                if t.elapsed() < std::time::Duration::from_millis(300) {
+                    return 0;
+                }
+            }
             //   VERSION 4  → wParam = MAKEWPARAM(uID, 事件)，lParam = 光标坐标
             //   旧协议     → wParam = uID，lParam = 鼠标消息（WM_LBUTTONUP 之类）
             let lo = (wp & 0xFFFF) as usize;
@@ -518,11 +754,12 @@ unsafe extern "system" fn hook_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             0
         }
         WM_HOTKEY => {
-            // 不再要求窗口有最小化按钮：对话框、无边框窗口也该能收
+            // 原版逻辑：前台窗口必须有最小化按钮才收（弹出的无边框窗口、
+            // 对话框本来就没法最小化，强行隐藏会很意外）
             let fg = GetForegroundWindow();
             if !fg.is_null() && fg != st().hwnd {
                 let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
-                if style & WS_CHILD == 0 {
+                if style & WS_MINIMIZEBOX != 0 {
                     minimize_to_tray(fg);
                 }
             }
@@ -838,8 +1075,10 @@ unsafe fn run_selftest() -> String {
     // 注入鼠标事件会被 UIPI 拦住（SendInput 返回 0），所以直接走 DLL 里的同一份判定
     if let Some(p) = GetProcAddress(hlib, c"HandleHit".as_ptr() as *const u8) {
         let f: unsafe extern "C" fn(u32, HWND, u32, i32) -> i32 = std::mem::transmute(p);
-        let ret = f(WM_NCRBUTTONDOWN, target, HTMINBUTTON as u32, 0);
-        log.push_str(&format!("handle_hit_ret={ret}\n"));
+        // 原版是「按下只吞掉，抬起才真收窗口」，这里成对模拟
+        let down = f(WM_NCRBUTTONDOWN, target, HTMINBUTTON as u32, 0);
+        let up = f(WM_NCRBUTTONUP, target, HTMINBUTTON as u32, 0);
+        log.push_str(&format!("handle_hit_ret={down},{up}\n"));
     } else {
         log.push_str("handle_hit_missing\n");
     }
@@ -1132,6 +1371,12 @@ fn main() {
             }
             if a == "--no-hook" {
                 use_hook = false;
+            }
+            if a == "--hooktray" {
+                HOOK_TRAY_ENABLED = true;
+            }
+            if a == "--promote" {
+                PROMOTE_ON_START = true;
             }
             if a == "--traydemo" {
                 run_traydemo();

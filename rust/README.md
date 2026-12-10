@@ -14,6 +14,14 @@ C++ 版（v4.14 简体中文版）的 Rust 重写，行为和原来的对齐：�
 
 普通右键点标题栏**不会**最小化——那是系统菜单，原版也刻意没抢。程序里的「关于」会显示当前实际生效的热键。
 
+收窗口的时机也照原版：右键**按下**只吞掉消息，**抬起**且还是同一个窗口才真的收进托盘，所以误按、按住拖都不会把窗口收走。
+
+## 托盘交互（照原版，没自创）
+
+- 回调协议用原版那套 `NOTIFYICON_VERSION = 3`：`wParam` 是图标序号、`lParam` 是事件（`NIN_SELECT` / `WM_CONTEXTMENU` / `WM_MOUSEMOVE`）。点图标还原、右键出菜单全靠外壳把这两条消息送回来。
+- **图标待在 Win11 的「托盘小三角」里是正常的**。Windows 11 默认把第三方图标放进溢出面板，这是系统行为，不是 bug；本程序**不会**去改注册表把它提到可见区。真想让某个图标常显，用系统自己的「设置 → 个性化 → 任务栏 → 其他系统托盘图标」，或给程序加 `--promote`（不推荐，会写 `HKCU\Control Panel\NotifyIconSettings`）。
+- 为什么不靠钩子自己判托盘点击（`--hooktray` 保留但默认关）：Win11 溢出面板里 `Shell_NotifyIconGetRect` 返回的是**小三角箭头**的位置，不是面板里那张图标的位置，钩子会把「点小三角开面板」误判成「点我们的图标」，反而把面板顶掉。所以托盘一律交给外壳回调。
+
 ## 自查
 
 两个开关，都不建常驻窗口：
@@ -22,8 +30,11 @@ C++ 版（v4.14 简体中文版）的 Rust 重写，行为和原来的对齐：�
 | --- | --- |
 | `RBTray.exe --diag` | 把加载 DLL、装钩子、注册热键的真实结果和错误码写进同目录 `rbtray-diag.txt` |
 | `RBTray.exe --selftest` | 真的跑一遍完整链路：开一个测试窗口 → 定位最小化按钮 → 触发同一条判定 → 看托盘图标有没有加上、窗口有没有被收走 → 再模拟左键把窗口叫回来，结果写进 `rbtray-selftest.txt` |
+| `RBTray.exe --no-hook` | 不装钩子，只留 `Ctrl+Alt+↓`（和其他钩子软件冲突时用） |
+| `RBTray.exe --promote` | 启动时把托盘图标设成常显（会写用户注册表，默认不做） |
+| `RBTray.exe --hooktray` | 托盘点击改由钩子自己判定（Win11 溢出面板下会误判，仅供排查） |
 
-`--selftest` 的 `in_tray=true` / `window_hidden=true` / `restore_v4=true` / `restore_legacy=true` 就是整条链路的铁证；哪一步断了，文件里对应那行会写失败原因。
+`--selftest` 的 `in_tray=true` / `window_hidden=true` / `restore_v4=true` / `restore_legacy=true` 就是整条链路的铁证；哪一步断了，文件里对应那行会写失败原因（`handle_hit_ret=1,1` 表示右键的按下、抬起都被正确吞掉）。
 
 里面还有一行 `balloon_modify=true balloon_cb=1 last_ev=0x0402`：带气球提示改一次图标，外壳会自己回一个 `NIN_BALLOONSHOW`。它不依赖任何鼠标操作，所以这一行通了就等于**「图标 → 外壳 → 本程序窗口 → 处理器」整条投递链是好用的**。投递有问题时这里会是 `balloon_cb=0`。
 
