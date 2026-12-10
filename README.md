@@ -1,82 +1,55 @@
-# RBTray 4.14 简体中文版 / Simplified Chinese
+# RBTray · Rust 版
 
-> 非官方汉化版 · 基于 [benbuck/rbtray](https://github.com/benbuck/rbtray) **v4.14**（上游最后一版，已维护模式）。
-> 本仓库是该项目的 fork，**界面文字改为简体中文 + 修复「托盘关闭窗口后图标残留」，其余逻辑与官方 v4.14 一致**。
-> 程序版本号保持 **4.14.0.0** 不变。
+把任意窗口**收进系统托盘**的小工具，任务栏保持干净。这一版是 [benbuck/rbtray](https://github.com/benbuck/rbtray) v4.14 的 Rust 重写：行为对着原来的简体中文版，界面全中文，只有 exe + 一个钩子 DLL，绿色免安装。
 
-RBTray 是一个极小的 Windows 常驻工具：把任意窗口**最小化到系统托盘**，让任务栏保持干净。
-本汉化版面向中文用户，托盘菜单、错误提示、「关于」对话框全部中文化，
-**「关于 RBTray」里附完整使用说明**（程序无主界面，装完即可查看怎么用）。
-
-**关键词 / Keywords**: RBTray 汉化, RBTray 中文版, 最小化到托盘, 简体中文,
-minimize to tray, system tray, Chinese translation, localized, Windows 10/11, 绿色版, 便携版
+**下载**：[Releases](https://github.com/Jonah-77/rbtray/releases/tag/v5.0.0-rust) → `RBTray-x64.zip` / `RBTray-x86.zip`，解压后 `RBTray.exe` 与 `RBHook.dll` 放同一目录，双击即用。
 
 ---
 
-## 直接下载就能用 / Download
+## 用法
 
-到 **[Releases 页面](https://github.com/Jonah-77/rbtray/releases/latest)** 下载，两种任选：
+| 动作 | 说明 |
+| --- | --- |
+| 右键点窗口的**最小化按钮** | 主路径，普通窗口都吃 |
+| `Shift` + 右键点**标题栏** | 窗口没有可点的按钮时用这个 |
+| `Ctrl+Alt+↓` | 收前台窗口；热键被占用时自动退到 `Ctrl+Alt+M`，两个都被占就不启用 |
 
-| 资产 | 用途 |
-|---|---|
-| `RBTray-4.14-zh-CN-Setup.exe` | 单文件安装器，双击即装。**安装目录可自行修改**（自动检测现有安装并预填，新装可点「浏览…」选任意文件夹）、自动备份原版、开机自启自动指向所选目录、可一键还原 |
-| `RBTray-4.14-zh-CN-Portable.zip` | 免安装。解压后进 `x64`（或 `x86`）目录双击 `RBTray.exe` 即用 |
+- 托盘图标**左键还原**，**右键出菜单**（还原 / 关闭窗口 / 关于 / 退出）。
+- 普通右键点标题栏不会最小化——那是系统菜单，原版也没抢。
+- **没有系统标题栏的程序**（游戏、启动器、CEF 套壳）客户区右键属于程序自己，不去抢，统一用 `Ctrl+Alt+↓`。
+- 图标待在 Win11 的「托盘小三角」溢出区里是系统行为，程序不改注册表把它提出来。想让某个图标常显，用系统的「设置 → 个性化 → 任务栏 → 其他系统托盘图标」。
+- 开机启动在「关于」窗口里勾，勾了建同名计划任务，取消就删，不另存配置。
 
-两个都是 **x64 + x86 双版本**。安装器未做数字签名（官方同样未签名），
-SmartScreen 若提示，点「更多信息 → 仍要运行」。
+## 这一版做了什么
 
-## 使用方法
+- **以管理员身份运行**：游戏、启动器基本都是管理员进程，普通权限调 `ShowWindow` 会被 UIPI 挡回来，表现就是「别的窗口都能收，就它不行」。首次启动过一次 UAC，之后交给开机启动的计划任务，登录不再弹。
+- **收窗口时连附属顶层小窗一起藏**：不少游戏把边框、贴片做成 owner 指向主窗口的 `WS_POPUP` 小窗口，主窗口隐藏时它们不跟着走，桌上会留一条淡淡的黑框；现在一并隐藏、还原时一并放回。
+- **钩子 DLL 按内容哈希落盘**：`%LOCALAPPDATA%\RBTray\hooks\<哈希>\`，同目录取最新的 `RBHook*.dll`。装新版本时老 DLL 常被资源管理器、游戏进程占着，覆盖必失败，这样换了 DLL 就自动生效，不用重启资源管理器。
+- **「关于」自己画**：标题、用法、开机启动勾选、当前权限与实际生效的热键，按系统 DPI 等比缩放，打开时居中在鼠标所在那块屏幕。
+- 图标沿用原版那张，由构建脚本编进 exe，窗口与托盘用同一份 `.ico`。
+- 逻辑逐条对齐原版，包括原版修过的「关闭窗口后托盘图标残留」：200ms 一次的位图复查，30 秒封顶，空闲时零 timer。
 
-- **右键**点击窗口的最小化按钮
-- 按住 **Shift** 右键点击标题栏
-- **Ctrl + Alt + ↓**
+## 版本与分支
 
-托盘里单击图标还原窗口；右键图标弹出中文菜单（关于 RBTray / 退出 RBTray / 关闭窗口 / 还原窗口）。
-若与其他钩子类软件冲突，快捷方式加 `--no-hook`，则只保留 `Ctrl+Alt+↓`。
+| 分支 | 内容 |
+| --- | --- |
+| `rust` | Rust 实现，**后续只更新这条线**，发布在 `v5.0.0-rust` |
+| `zh-CN` | 原来的 4.14 简体中文汉化（C++），保留存档，不再更新 |
+| `main` | 上游 benbuck/rbtray 的同步基线 |
 
-## 汉化范围
+两个版本都会注册同一个热键，别同时跑。
 
-| 位置 | 变化 |
-|---|---|
-| 托盘右键菜单 4 项 | About/Exit/Restore/Close → 关于 RBTray / 退出 RBTray / 还原窗口 / 关闭窗口 |
-| 运行期提示 7 条 | 创建菜单失败、已在运行中、加载 RBHook.dll 失败、安装鼠标钩子失败、注册窗口类失败、创建窗口失败、注册热键失败（含占用提示） |
-| 关于对话框 | 标题、许可证说明、版权行、「确定」按钮；新增「使用说明」分组框（三种最小化方式、还原/菜单、退出、`--no-hook`、UWP 限制）；字体 Microsoft YaHei UI 9pt，版面加宽 |
-| 文件版本说明 | 追加「最小化到系统托盘 · 简体中文版」 |
+## 从源码构建
 
-保留英文：作者姓名、网址、`LegalCopyright` 法律版权文本（不翻译法律文本）。
-
-**源码改动仅两个文件**：`RBTray.cpp`（UTF-8 BOM，`cl /utf-8`）与
-`RBTray.rc`（GBK + `#pragma code_page(936)`，`LANG_CHINESE/SUBLANG_CHINESE_SIMPLIFIED`）。
-`RBHook.cpp` 及全部工程文件与上游 v4.14 完全一致 —— 该 DLL 内没有任何界面文字，
-因此汉化不需要替换它（也避免了全局钩子 DLL 被进程占用无法覆写的问题）。
-
-## 与官方 / 其他中文版的区别
-
-| | 官方 v4.14 | scavin v4.15 | 本版 |
-|---|---|---|---|
-| 界面 | 英文 | 菜单+About 按钮中文，错误提示仍英文 | 全部中文 |
-| 核心逻辑 | — | 改了最小化/还原（`SW_MINIMIZE`/`SW_RESTORE`）、升版本号、加第三方署名 | **与官方零改动** |
-| 交付 | 裸 zip | 裸 zip | 安装器 + 绿色版 + 备份/还原 |
-
-## 构建
-
-MSVC (v14.5x) + Windows SDK 10，Unicode (`/DUNICODE /D_UNICODE`)：
-
-```
-cl /c /O2 /MT /DUNICODE /D_UNICODE /utf-8 RBTray.cpp RBHook.cpp
-rc /fo RBTray.res RBTray.rc            # rc.exe 按 code_page(936) 解析
-link /DLL  RBHook.obj  -> RBHook.dll    # 生成导入库
-link /SUBSYSTEM:WINDOWS RBTray.obj RBTray.res RBHook.lib user32.lib shell32.lib
+```bash
+cargo build --release --target x86_64-pc-windows-msvc          # 64 位
+cargo build --release --target i686-pc-windows-msvc            # 32 位，需先 rustup target add
 ```
 
-## 已知限制（沿用上游）
+产物在 `target/<triple>/release/`：`RBTray.exe` + `RBHook.dll`，两个文件必须放同一目录。钩子要注入到每个进程里，系统只允许同位数注入，所以 x86 / x64 分开打。
 
-- UWP / 商店应用（如 WhatsApp）无法正确最小化
-- 托盘最多同时挂 64 个窗口
-- `Ctrl+Alt+↓` 可能被显卡「旋转屏幕」热键占用
+工程结构、自查开关（`--diag` / `--selftest`）、托盘事件的坑与 32 位的注意事项都写在 [`rust/README.md`](rust/README.md)。
 
-## 许可与致谢
+## 许可证
 
-**GPL v2 or later**，见 `LICENSE.txt`。本仓库是 fork，保留原作者全部版权声明：
-Nikolay Redko, J.D. Purcell, Benbuck Nason。汉化部分同样以 GPL 发布。
-非官方版本，与上游作者无关。
+GPL-2.0-or-later，跟上游一致。原项目版权归 benbuck 与 RBTray 贡献者。
