@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{UpdateWindow,
+use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST, UpdateWindow,
     GetStockObject, CreateFontW, SetBkMode, COLOR_BTNFACE, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, InvalidateRect,
     TRANSPARENT,
 };
@@ -1017,15 +1017,29 @@ unsafe fn show_about() {
         bottom: ds(272),
     };
     AdjustWindowRectEx(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0);
+    let ww = rc.right - rc.left;
+    let wh = rc.bottom - rc.top;
+    // 摆到鼠标所在那块屏幕的正中间（CW_USEDEFAULT 会贴着左上角，看着像没摆好）
+    let mut pt: POINT = std::mem::zeroed();
+    GetCursorPos(&mut pt);
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let (mut x, mut y) = (CW_USEDEFAULT, CW_USEDEFAULT);
+    if GetMonitorInfoW(mon, &mut mi) != 0 {
+        let wk = mi.rcWork;
+        x = wk.left + ((wk.right - wk.left) - ww) / 2;
+        y = wk.top + ((wk.bottom - wk.top) - wh) / 2;
+    }
     let hwnd = CreateWindowExW(
         0,
         cls.as_ptr(),
         title.as_ptr(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        rc.right - rc.left,
-        rc.bottom - rc.top,
+        x,
+        y,
+        ww,
+        wh,
         std::ptr::null_mut(),
         std::ptr::null_mut(),
         hinst,
