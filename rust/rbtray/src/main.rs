@@ -531,7 +531,14 @@ unsafe fn add_window_to_tray(hwnd: HWND) -> bool {
         None => return false,
     };
     st().items[slot] = hwnd;
-    add_to_tray(slot)
+    if !add_to_tray(slot) {
+        st().items[slot] = std::ptr::null_mut();
+        return false;
+    }
+    // 图标顺序：外壳没给任何「追加到末尾」的接口，新收的必然出现在溢出面板最上面
+    // （实测 uID 高低、删了重加都不影响——位置按图标第一次注册时定死）。
+    // 所以这里只管挑空槽，顺序交给系统，用户想改就在面板里拖。
+    true
 }
 
 unsafe fn remove_from_tray(slot: usize) -> bool {
