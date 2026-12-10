@@ -63,10 +63,16 @@ const CLOSE_POLL_MAX: i32 = 150; // 上限 30 秒
 const NIN_SELECT_V4: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
 
+/// 单个被收窗口最多顺带藏几个附属顶层窗口
+const MAX_COMPANIONS: usize = 4;
+
 struct State {
     hlib: HMODULE,
     hwnd: HWND,
     items: [HWND; MAXTRAYITEMS],
+    /// 收进托盘时一并藏起来的附属顶层窗口（游戏外框条、启动器贴片这类，
+    /// 它们 owner 指向主窗口但自己是 WS_POPUP，不跟着隐藏就会在桌面上留个黑框）
+    companions: [[HWND; MAX_COMPANIONS]; MAXTRAYITEMS],
     for_menu: HWND,
     close_pending: u64,
     close_ticks: i32,
@@ -542,7 +548,53 @@ unsafe fn remove_window_from_tray(hwnd: HWND) -> bool {
         return false;
     }
     st().items[slot] = std::ptr::null_mut();
+    for i in 0..MAX_COMPANIONS {
+        st().companions[slot][i] = std::ptr::null_mut();
+    }
     true
+}
+
+static mut COMP_TARGET: HWND = std::ptr::null_mut();
+static mut COMP_SLOT: usize = 0;
+static mut COMP_N: usize = 0;
+
+unsafe extern "system" fn comp_enum(hwnd: HWND, _l: LPARAM) -> i32 {
+    if hwnd == COMP_TARGET || IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    // 只看「owner 就是它」的顶层窗口：游戏自绘的外框条、启动器贴片都在这类里。
+    // 真正的子窗口本来就跟着父窗口一起隐藏，不用管。
+    if GetWindow(hwnd, GW_OWNER) != COMP_TARGET {
+        return 1;
+    }
+    if COMP_N < MAX_COMPANIONS {
+        st().companions[COMP_SLOT][COMP_N] = hwnd;
+        COMP_N += 1;
+    }
+    1
+}
+
+unsafe fn hide_companions(target: HWND, slot: usize) {
+    COMP_TARGET = target;
+    COMP_SLOT = slot;
+    COMP_N = 0;
+    EnumWindows(Some(comp_enum), 0);
+    for i in 0..COMP_N {
+        let h = st().companions[slot][i];
+        if !h.is_null() {
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
+unsafe fn show_companions(slot: usize) {
+    for i in 0..MAX_COMPANIONS {
+        let h = st().companions[slot][i];
+        if !h.is_null() && IsWindow(h) != 0 {
+            ShowWindow(h, SW_SHOWNA);
+        }
+        st().companions[slot][i] = std::ptr::null_mut();
+    }
 }
 
 unsafe fn minimize_to_tray(hwnd: HWND) {
@@ -565,7 +617,9 @@ unsafe fn minimize_to_tray(hwnd: HWND) {
         use std::sync::atomic::Ordering::Relaxed;
         if add_window_to_tray(target) {
             ADD_OK.fetch_add(1, Relaxed);
-            log_tray_line(&format!("add ok slot={:?} win={target:?}", index_of(&st().items, target)));
+            let slot = index_of(&st().items, target).unwrap_or(0);
+            log_tray_line(&format!("add ok slot=Some({slot}) win={target:?}"));
+            hide_companions(target, slot);
         } else {
             ADD_FAIL.fetch_add(1, Relaxed);
             log_tray_line(&format!("add FAIL win={target:?}"));
@@ -576,11 +630,15 @@ unsafe fn minimize_to_tray(hwnd: HWND) {
 }
 
 unsafe fn restore_from_tray(hwnd: HWND) {
+    let slot = index_of(&st().items, hwnd);
     // 被最小化的用 SW_RESTORE；直接 SW_SHOW 会留下一个「还最小化着」的任务栏按钮
     if IsIconic(hwnd) != 0 {
         ShowWindow(hwnd, SW_RESTORE);
     } else {
         ShowWindow(hwnd, SW_SHOW);
+    }
+    if let Some(s) = slot {
+        show_companions(s);
     }
     SetForegroundWindow(hwnd);
     remove_window_from_tray(hwnd);
@@ -864,8 +922,8 @@ unsafe extern "system" fn about_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 hwnd,
                 "STATIC",
                 "右键窗口的最小化按钮 → 收进托盘\n\
-                 没有系统标题栏的程序：右键右上角，或 Shift+右键顶部\n\
-                 Ctrl+Alt+↓ → 把前台窗口收进托盘\n\
+                 Shift+右键标题栏 → 没有小按钮的窗口用这个\n\
+                 Ctrl+Alt+↓ → 收前台窗口（游戏、无标题栏的程序用这个）\n\
                  托盘图标：左键还原，右键出菜单",
                 0,
                 0,
@@ -1223,6 +1281,7 @@ unsafe fn run_traydemo() {
         hlib: std::ptr::null_mut(),
         hwnd,
         items: [std::ptr::null_mut(); MAXTRAYITEMS],
+        companions: [[std::ptr::null_mut(); MAX_COMPANIONS]; MAXTRAYITEMS],
         for_menu: std::ptr::null_mut(),
         close_pending: 0,
         close_ticks: 0,
@@ -1328,6 +1387,7 @@ unsafe fn run_selftest() -> String {
         hlib,
         hwnd: std::ptr::null_mut(),
         items: [std::ptr::null_mut(); MAXTRAYITEMS],
+        companions: [[std::ptr::null_mut(); MAX_COMPANIONS]; MAXTRAYITEMS],
         for_menu: std::ptr::null_mut(),
         close_pending: 0,
         close_ticks: 0,
@@ -1793,6 +1853,7 @@ fn main() {
             hlib: std::ptr::null_mut(),
             hwnd: std::ptr::null_mut(),
             items: [std::ptr::null_mut(); MAXTRAYITEMS],
+            companions: [[std::ptr::null_mut(); MAX_COMPANIONS]; MAXTRAYITEMS],
             for_menu: std::ptr::null_mut(),
             close_pending: 0,
             close_ticks: 0,
