@@ -10,7 +10,10 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+use windows_sys::Win32::Graphics::Gdi::{UpdateWindow,
+    GetStockObject, CreateFontW, SetBkMode, COLOR_BTNFACE, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, InvalidateRect,
+    TRANSPARENT,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey,
@@ -23,7 +26,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD,
 };
 
 const NAME: &str = "RBTrayHook";
@@ -90,6 +93,65 @@ fn exe_dir() -> std::path::PathBuf {
 
 fn dll_path() -> std::path::PathBuf {
     exe_dir().join("RBHook.dll")
+}
+
+/// 同目录里最新的一份钩子 DLL（`RBHook.dll` 或 `RBHook-*.dll`）。
+fn newest_hook_dll() -> std::path::PathBuf {
+    let dir = exe_dir();
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with("rbhook") || !name.ends_with(".dll") {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            let Ok(t) = meta.modified() else { continue };
+            if best.as_ref().map(|(bt, _)| t > *bt).unwrap_or(true) {
+                best = Some((t, e.path()));
+            }
+        }
+    }
+    best.map(|(_, p)| p).unwrap_or_else(dll_path)
+}
+
+/// 真正给 SetWindowsHookEx 用的 DLL 路径。
+///
+/// 钩子 DLL 会被注入到每个进程里，进程一用上就把文件占住了，升级时覆盖不了；
+/// 而且同名同路径的模块在进程里已经加载过，就算换了文件也还是跑旧代码。
+/// 所以按内容哈希复制一份到 `%LOCALAPPDATA%\RBTray\hooks\<hash>\` 再加载：
+/// 新版本一换哈希就是新路径，进程会重新加载新代码，旧文件也不用去抢。
+fn hook_dll_path() -> std::path::PathBuf {
+    // RBHook.dll 经常被已经注入过的进程占着、改不动，所以同目录里
+    // RBHook*.dll 都算候选，取最新的那个。升级时把新 DLL 换个名字
+    // （例如 RBHook-<版本>.dll）丢进去就能生效，不用重启 explorer。
+    let src = newest_hook_dll();
+    let Ok(bytes) = std::fs::read(&src) else {
+        return src;
+    };
+    // FNV-1a 足够区分构建，不用拉哈希库
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes.iter() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= bytes.len() as u64;
+    let tag = format!("{h:016x}");
+    let Ok(local) = std::env::var("LOCALAPPDATA") else {
+        return src;
+    };
+    let dir = std::path::PathBuf::from(local).join("RBTray").join("hooks").join(&tag);
+    let dst = dir.join("RBHook.dll");
+    if dst.is_file() {
+        return dst;
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return src;
+    }
+    match std::fs::copy(&src, &dst) {
+        Ok(_) => dst,
+        Err(_) => src,
+    }
 }
 
 /// SetWindowsHookEx 的失败码：注册失败时要原样报出来，不然只能靠猜。
@@ -611,21 +673,313 @@ unsafe fn execute_menu() {
     DestroyMenu(menu);
 }
 
-unsafe fn show_about() {
+// ── 开机启动（计划任务，最高权限，登录时自动跑） ──────────────────────
+
+const TASK_NAME: &str = "RBTray";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn run_schtasks(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("schtasks")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("调用 schtasks 失败：{e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let msg = if err.is_empty() {
+        format!("schtasks 返回代码 {}", out.status.code().unwrap_or(-1))
+    } else {
+        err
+    };
+    Err(msg)
+}
+
+fn autostart_enabled() -> bool {
+    run_schtasks(&["/Query", "/TN", TASK_NAME]).is_ok()
+}
+
+fn set_autostart(on: bool) -> Result<(), String> {
+    if on {
+        let exe = std::env::current_exe().map_err(|e| format!("取不到程序路径：{e}"))?;
+        let tr = format!("\"{}\"", exe.display());
+        run_schtasks(&[
+            "/Create", "/F", "/TN", TASK_NAME, "/SC", "ONLOGON", "/RL", "HIGHEST", "/TR", &tr,
+        ])
+    } else if !autostart_enabled() {
+        Ok(())
+    } else {
+        run_schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])
+    }
+}
+
+/// 自己是不是管理员：直接试着按「可写」打开一个只有管理员能写的键，
+/// 打开成功就算提权了（不写任何东西）。
+unsafe fn is_elevated() -> bool {
+    let path = wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
+    let mut h: HKEY = std::ptr::null_mut();
+    if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_SET_VALUE, &mut h) == 0 {
+        RegCloseKey(h);
+        return true;
+    }
+    false
+}
+
+// ── 关于窗口 ─────────────────────────────────────────────────────────
+
+const IDC_AUTOSTART: usize = 0x1201;
+const IDC_CLOSE: usize = 0x1202;
+const IDC_STATUS: usize = 0x1203;
+
+static mut ABOUT_HWND: HWND = std::ptr::null_mut();
+static mut ABOUT_BOX: HWND = std::ptr::null_mut();
+static mut ABOUT_STATUS: HWND = std::ptr::null_mut();
+static mut FONT_TEXT: HFONT = std::ptr::null_mut();
+static mut FONT_TITLE: HFONT = std::ptr::null_mut();
+
+/// 设计稿按 96dpi 排，实际按系统 DPI 等比放大（进程是 DPI-aware，必须自己缩）。
+unsafe fn about_scale() -> f32 {
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForSystem();
+    if dpi > 0 {
+        dpi as f32 / 96.0
+    } else {
+        1.0
+    }
+}
+
+unsafe fn ui_font(pt: i32) -> HFONT {
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForSystem().max(96) as i32;
+    let h = CreateFontW(
+        -((pt * dpi + 36) / 72),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        134,
+        0,
+        0,
+        5,
+        0,
+        wide("Microsoft YaHei UI").as_ptr(),
+    );
+    if h.is_null() {
+        GetStockObject(DEFAULT_GUI_FONT) as HFONT
+    } else {
+        h
+    }
+}
+
+unsafe fn font_text() -> HFONT {
+    if FONT_TEXT.is_null() {
+        FONT_TEXT = ui_font(9);
+    }
+    FONT_TEXT
+}
+
+unsafe fn font_title() -> HFONT {
+    if FONT_TITLE.is_null() {
+        FONT_TITLE = ui_font(12);
+    }
+    FONT_TITLE
+}
+
+/// 设计稿坐标（96dpi）→ 实际像素
+unsafe fn ds(v: i32) -> i32 {
+    (v as f32 * about_scale()).round() as i32
+}
+
+unsafe fn ctrl(parent: HWND, class: &str, text: &str, style: u32, id: usize, x: i32, y: i32, w: i32, h: i32) -> HWND {
+    let cls = wide(class);
+    let t = wide(text);
+    let font = font_text();
+    let hwnd = CreateWindowExW(
+        0,
+        cls.as_ptr(),
+        t.as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        ds(x),
+        ds(y),
+        ds(w),
+        ds(h),
+        parent,
+        id as HMENU,
+        GetModuleHandleW(std::ptr::null()),
+        std::ptr::null_mut(),
+    );
+    if !hwnd.is_null() && !font.is_null() {
+        SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+    }
+    hwnd
+}
+
+unsafe fn about_refresh_status() {
+    if ABOUT_STATUS.is_null() {
+        return;
+    }
     let hk = if HOTKEY_LABEL.is_empty() {
-        "（热键被占用，未启用）"
+        "未启用（被别的程序占用）"
     } else {
         HOTKEY_LABEL
     };
-    let body = format!(
-        "RBTray 5.0（Rust 重写）\n\n\
-         右键点击窗口的最小化按钮 → 收进托盘\n\
-         按住 Shift 右键点击标题栏 → 同上\n\
-         {hk} → 把前台窗口收进托盘\n\n\
-         托盘图标左键还原，右键出菜单。\n\n\
-         许可证：GPL-2.0-or-later"
+    let admin = if is_elevated() {
+        "管理员 —— 提权程序（部分游戏、带反作弊的启动器）也能收"
+    } else {
+        "普通用户 —— 提权程序的窗口收不动，右键「以管理员身份运行」再开一次"
+    };
+    let auto = if autostart_enabled() {
+        "已开启（登录时自动运行）"
+    } else {
+        "未开启"
+    };
+    let text = format!(
+        "当前权限：{admin}\n开机启动：{auto}\n热键：{hk}"
     );
-    msgbox(&body, MB_ICONINFORMATION);
+    let t = wide(&text);
+    SetWindowTextW(ABOUT_STATUS, t.as_ptr());
+    if !ABOUT_BOX.is_null() {
+        SendMessageW(
+            ABOUT_BOX,
+            BM_SETCHECK,
+            if autostart_enabled() { 1 } else { 0 },
+            0,
+        );
+        InvalidateRect(ABOUT_BOX, std::ptr::null(), 1);
+    }
+}
+
+unsafe extern "system" fn about_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            ABOUT_HWND = hwnd;
+            let title = ctrl(hwnd, "STATIC", "RBTray 5.0（Rust 重写）", 0, 0, 20, 12, 480, 26);
+            if !title.is_null() {
+                SendMessageW(title, WM_SETFONT, font_title() as WPARAM, 1);
+            }
+            ctrl(
+                hwnd,
+                "STATIC",
+                "右键窗口的最小化按钮 → 收进托盘\n\
+                 没有系统标题栏的程序：右键右上角，或 Shift+右键顶部\n\
+                 Ctrl+Alt+↓ → 把前台窗口收进托盘\n\
+                 托盘图标：左键还原，右键出菜单",
+                0,
+                0,
+                20,
+                50,
+                480,
+                78,
+            );
+            ABOUT_BOX = ctrl(
+                hwnd,
+                "BUTTON",
+                "开机自动启动（计划任务，管理员权限，开机不弹 UAC）",
+                BS_AUTOCHECKBOX as u32,
+                IDC_AUTOSTART,
+                20,
+                132,
+                480,
+                22,
+            );
+            ABOUT_STATUS = ctrl(hwnd, "STATIC", "", 0, IDC_STATUS, 20, 156, 480, 58);
+            ctrl(
+                hwnd,
+                "BUTTON",
+                "关闭",
+                BS_PUSHBUTTON as u32,
+                IDC_CLOSE,
+                404,
+                216,
+                96,
+                28,
+            );
+            about_refresh_status();
+            0
+        }
+        WM_COMMAND => {
+            let id = wp & 0xFFFF;
+            match id {
+                IDC_AUTOSTART => {
+                    let on = SendMessageW(ABOUT_BOX, BM_GETCHECK, 0, 0) == 1;
+                    if let Err(e) = set_autostart(on) {
+                        msgbox(&format!("设置开机启动失败：\n{e}"), MB_ICONERROR);
+                    }
+                    about_refresh_status();
+                }
+                IDC_CLOSE => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = wp as HDC;
+            SetBkMode(hdc, TRANSPARENT as i32);
+            (COLOR_BTNFACE + 1) as LRESULT
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            ABOUT_HWND = std::ptr::null_mut();
+            ABOUT_BOX = std::ptr::null_mut();
+            ABOUT_STATUS = std::ptr::null_mut();
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn show_about() {
+    if !ABOUT_HWND.is_null() {
+        SetForegroundWindow(ABOUT_HWND);
+        return;
+    }
+    let cls = wide("RBTrayAbout");
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let mut wc: WNDCLASSW = std::mem::zeroed();
+    wc.lpfnWndProc = Some(about_proc);
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+    wc.hbrBackground = (COLOR_BTNFACE + 1) as HBRUSH;
+    wc.lpszClassName = cls.as_ptr();
+    RegisterClassW(&wc);
+    let title = wide("关于 RBTray");
+    // 固定客户区 520x300，不做 DPI 自绘缩放，交给系统按缩放比整体放大（和系统对话框一致）
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: ds(520),
+        bottom: ds(272),
+    };
+    AdjustWindowRectEx(&mut rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0);
+    let hwnd = CreateWindowExW(
+        0,
+        cls.as_ptr(),
+        title.as_ptr(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null_mut(),
+    );
+    if hwnd.is_null() {
+        msgbox("打不开关于窗口。", MB_ICONERROR);
+        return;
+    }
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    SetForegroundWindow(hwnd);
 }
 
 // ── 主窗口消息 ───────────────────────────────────────────────────────
@@ -960,7 +1314,7 @@ unsafe fn desktop_name() -> String {
 unsafe fn run_selftest() -> String {
     let mut log = String::new();
     log.push_str(&format!("desktop={}\n", desktop_name()));
-    let dll = dll_path();
+    let dll = hook_dll_path();
     log.push_str(&format!("dll_exists={}\n", dll.exists()));
 
     let dllw = wide(&dll.to_string_lossy());
@@ -1272,7 +1626,7 @@ unsafe fn run_selftest() -> String {
 
 /// `--diag`：不建窗口、不驻留，只把加载与挂钩的真实错误码写成一份文本。
 unsafe fn run_diag() {
-    let dll = dll_path();
+    let dll = hook_dll_path();
     let mut out = String::new();
     out.push_str(&format!("arch={}\n", std::env::consts::ARCH));
     out.push_str(&format!(
@@ -1447,7 +1801,7 @@ fn main() {
         ST = Box::into_raw(state);
 
         if use_hook {
-            let dll = dll_path();
+            let dll = hook_dll_path();
             if !dll.exists() {
                 msgbox(
                     &format!(
@@ -1566,3 +1920,9 @@ mod tests {
         assert_eq!(index_of(&items, std::ptr::null_mut()), None);
     }
 }
+
+
+
+
+
+

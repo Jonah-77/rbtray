@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const NAME: &str = "RBTrayHook";
@@ -44,19 +45,24 @@ unsafe fn main_window() -> HWND {
 }
 
 /// 命中判定与通知：真实钩子和自测共用这一份。
+///
+/// 系统标题栏的右键走 WM_NCRBUTTON*，自绘外框的窗口没有非客户区，
+/// 右键落在客户区上是 WM_RBUTTON*——两种都认。
 #[no_mangle]
 pub unsafe extern "C" fn HandleHit(msg: u32, hwnd: HWND, hitcode: u32, shift: BOOL) -> BOOL {
     let hit = hitcode == HTMINBUTTON || (hitcode == HTCAPTION && shift != 0);
     if !hit {
         return 0;
     }
+    let down = msg == WM_NCRBUTTONDOWN || msg == WM_RBUTTONDOWN;
+    let up = msg == WM_NCRBUTTONUP || msg == WM_RBUTTONUP;
     // 原版逻辑：按下只记窗口并吞掉，抬起且是同一个窗口才真的收进托盘。
     // 这样拖动/误按都不会收窗口，系统也不会弹出标题栏菜单。
-    if msg == WM_NCRBUTTONDOWN {
+    if down {
         LAST_HIT = hwnd;
         return 1;
     }
-    if msg == WM_NCRBUTTONUP {
+    if up {
         if LAST_HIT == hwnd {
             let top = main_window();
             if !top.is_null() {
@@ -109,6 +115,35 @@ unsafe fn on_taskbar(pt: POINT) -> bool {
     false
 }
 
+/// 自绘外框的窗口（游戏启动器、浏览器内核套壳这类）没有系统标题栏，
+/// 最小化按钮是画在客户区里的，系统给过来的命中码只会是 HTCLIENT。
+///
+/// 只在「没有 WS_CAPTION」的顶层窗口上做补偿，普通窗口的客户区一律不碰：
+/// - 按住 Shift 右键顶部一条 → 当最小化按钮；
+/// - 不按 Shift 时只认右上角那一块（各家启动器的「—」都在这）。
+unsafe fn frameless_top_button(hwnd: HWND, pt: POINT) -> bool {
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    if style & WS_CHILD != 0 || style & WS_CAPTION == WS_CAPTION {
+        return false;
+    }
+    let mut r: RECT = std::mem::zeroed();
+    if GetWindowRect(hwnd, &mut r) == 0 {
+        return false;
+    }
+    let dpi = GetDpiForWindow(hwnd);
+    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+    let band = (44.0 * scale) as i32;
+    if pt.x < r.left || pt.x >= r.right || pt.y < r.top || pt.y >= r.top + band {
+        return false;
+    }
+    let shift = ((GetKeyState(VK_SHIFT as i32) as u16) & 0x8000) != 0;
+    if shift {
+        return true;
+    }
+    let zone = ((110.0 * scale) as i32).max(60);
+    pt.x >= r.right - zone
+}
+
 /// 标题栏右键：命中最小化按钮，或 Shift + 标题栏。
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     HOOK_HITS.fetch_add(1, Ordering::Relaxed);
@@ -120,15 +155,26 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         LAST_HWND.store(info.hwnd as u32, Ordering::Relaxed);
         if msg == WM_NCRBUTTONDOWN || msg == WM_NCRBUTTONUP {
             hook_trace(msg, info.wHitTestCode as i32, info.hwnd as i32, true);
-            if info.wHitTestCode != HTCLIENT {
+            let mut hitcode = info.wHitTestCode as u32;
+            if hitcode == HTCLIENT && frameless_top_button(info.hwnd, info.pt) {
+                hitcode = HTMINBUTTON;
+            }
+            if hitcode != HTCLIENT {
                 let shift = ((GetKeyState(VK_SHIFT as i32) as u16) & 0x8000) != 0;
-                if HandleHit(msg, info.hwnd, info.wHitTestCode as u32, shift as BOOL) != 0 {
+                if HandleHit(msg, info.hwnd, hitcode, shift as BOOL) != 0 {
                     return 1;
                 }
                 // 没点中最小化按钮（右键点在别处）就别留着上次的记录
                 LAST_HIT = std::ptr::null_mut();
             }
         } else if msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP {
+            // 客户区右键：只有「自绘外框」的窗口才可能在顶部这一条里画了
+            // 最小化按钮（游戏启动器、浏览器套壳都是这么做的）。
+            if frameless_top_button(info.hwnd, info.pt) {
+                if HandleHit(msg, info.hwnd, HTMINBUTTON, 1) != 0 {
+                    return 1;
+                }
+            }
             LAST_HIT = std::ptr::null_mut();
         }
 

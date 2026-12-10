@@ -37,6 +37,9 @@ fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let ico = manifest.join("..").join("..").join("RBTray.ico");
     println!("cargo:rerun-if-changed={}", ico.display());
+    // exe 要管理员权限：部分游戏/启动器是提权进程，普通权限连它的窗口都动不了
+    let app_manifest = manifest.join("app.manifest");
+    println!("cargo:rerun-if-changed={}", app_manifest.display());
     if !ico.is_file() {
         println!("cargo:warning=no RBTray.ico, skip exe icon");
         return;
@@ -57,8 +60,15 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let rc_file = out.join("rbtray.rc");
     let res_file = out.join("rbtray.res");
+    // 清单文件复制到 OUT_DIR：rc 的相对路径以 rc 文件所在目录为基准
+    let mut res_extra = String::new();
+    if app_manifest.is_file() && fs::copy(&app_manifest, out.join("app.manifest")).is_ok() {
+        res_extra.push_str("1 24 \"app.manifest\"\n");
+    } else {
+        println!("cargo:warning=no app.manifest, exe will not ask for admin");
+    }
     let script = format!(
-        "1 ICON \"{ico_posix}\"\n\
+        "{res_extra}1 ICON \"{ico_posix}\"\n\
          1 VERSIONINFO\n\
          FILEVERSION 5,0,0,0\n\
          PRODUCTVERSION 5,0,0,0\n\
