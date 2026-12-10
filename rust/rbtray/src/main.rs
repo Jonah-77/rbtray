@@ -56,9 +56,9 @@ const CLOSE_POLL_TIMER: usize = 0x2000;
 const CLOSE_POLL_MS: u32 = 200;
 const CLOSE_POLL_MAX: i32 = 150; // 上限 30 秒
 
-/// NOTIFYICON_VERSION_4 的回调事件号（避免依赖外壳头里的宏）
+/// 托盘回调事件号（避免依赖外壳头里的宏）
 const NIN_SELECT_V4: u32 = 0x0400;
-// NIN_KEYSELECT(0x0401) 也走同一个默认分支，不必单列常量
+const NIN_KEYSELECT: u32 = 0x0401;
 
 struct State {
     hlib: HMODULE,
@@ -503,8 +503,10 @@ unsafe fn minimize_to_tray(hwnd: HWND) {
         use std::sync::atomic::Ordering::Relaxed;
         if add_window_to_tray(target) {
             ADD_OK.fetch_add(1, Relaxed);
+            log_tray_line(&format!("add ok slot={:?} win={target:?}", index_of(&st().items, target)));
         } else {
             ADD_FAIL.fetch_add(1, Relaxed);
+            log_tray_line(&format!("add FAIL win={target:?}"));
             ShowWindow(target, SW_SHOW);
             SetForegroundWindow(target);
         }
@@ -740,15 +742,23 @@ unsafe extern "system" fn hook_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 if target.is_null() {
                     return 0;
                 }
-                let is_menu =
-                    ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP || ev == WM_RBUTTONDOWN;
-                if is_menu {
-                    st().for_menu = target;
-                    execute_menu();
-                } else {
-                    // 非右键一律当左键：不管系统给了 NIN_SELECT、WM_LBUTTONUP
-                    // 还是别的什么事件号，点一下就得把窗口还回来
-                    restore_from_tray(target);
+                // 照原版只认三种事件，别的一律不动。鼠标划过图标时外壳会送
+                // WM_MOUSEMOVE(0x0200)，以前被当成左键，结果"还没点窗口就跳出来"。
+                match ev {
+                    // 原版这里只刷新图标/提示，绝不还原窗口
+                    WM_MOUSEMOVE => refresh_in_tray(target),
+                    // 左键：v3 协议下抬起后才补一个 NIN_SELECT，双击给 DBLCLK
+                    NIN_SELECT_V4 | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        restore_from_tray(target)
+                    }
+                    // 右键：只认 WM_CONTEXTMENU（原版就是这一条）。外壳在 v3 下会
+                    // 先送 WM_RBUTTONUP 再送 WM_CONTEXTMENU，两个都当菜单会弹两次
+                    // ——TrackPopupMenu 是阻塞的，第二次要等第一次关掉才执行。
+                    WM_CONTEXTMENU => {
+                        st().for_menu = target;
+                        execute_menu();
+                    }
+                    _ => {}
                 }
             }
             0
